@@ -817,7 +817,213 @@ USED_SOURCES: 1, 2
 
 NAISTERA_TOKEN = "x292aUIwo7hh1xIMjti13qHg"
 STYLES_GUIDE_URL = "https://t.me/naistera_old/258"
+ART_GUIDE_TELEGRAPH_URL = "https://telegra.ph/Generacii-artov-v-Ekaterine-II-11-26"
+ART_QUIZ_FILE = os.path.join(PERSISTENT_DIR, "art_quiz.json")
+ART_QUIZ_COOLDOWN_SECONDS = 3 * 3600  # 3 часа ожидания после ошибки
 
+ART_QUIZ_QUESTIONS = [
+    {
+        "q": "Какое правило пользования генерациями и наказание за злоупотребление указаны в руководстве?",
+        "options": [
+            "На весь чат выделено 100 генераций в день; за обильный спам генерациями ради шутки выдаётся чёрный список с платным выходом.",
+            "Каждому участнику даётся 100 генераций в сутки; при превышении доступ автоматически восстанавливается на следующий день.",
+            "На чат выделено 100 генераций в неделю; за злоупотребление модерация ограничивается устным предупреждением без блокировки доступа."
+        ]
+    },
+    {
+        "q": "Нейросеть NovelAI v4.5 не имеет жёсткой цензуры. Что будет, если отправить в общий чат картинку, противоречащую нормам (особенно без спойлера)?",
+        "options": [
+            "Модерация удалит изображение и выдаст нарушителю аут (варн + мут).",
+            "Бот автоматически скроет картинку под спойлер, если в тексте запроса встречались сомнительные слова.",
+            "Наказание последует только в случае жалобы другого игрока; при первом нарушении картинку просто попросят убрать."
+        ]
+    },
+    {
+        "q": "Как правильно поступить, если при сканировании вашей единственной фотографии Катя перепутала оттенок волос, или вы случайно нажали не ту кнопку в студии?",
+        "options": [
+            "Исправить ошибку через кнопку «Правки внешности», а если нажали кнопку случайно — просто написать слово «отмена».",
+            "Удалить персонажа и загрузить фото заново; чтобы выйти из режима ввода, нужно снова прописать команду /студия.",
+            "Прислать сразу 3–5 фотографий с разным освещением для переобучения профиля, а для отмены проигнорировать сообщение."
+        ]
+    },
+    {
+        "q": "Нужно ли выбирать стиль в /студия перед тем, как начинать генерировать арты?",
+        "options": [
+            "Да, стиль нужно обязательно выбрать заранее перед генерацией.",
+            "Необязательно: без выбранного стиля нейросеть автоматически подбирает подходящую рисовку под сюжет вашего запроса.",
+            "Стиль требуется задавать только в «Прямом режиме», а в «Режиме ИИ» он не учитывается."
+        ]
+    },
+    {
+        "q": "Зачем необходимо обязательно выбирать стиль перед генерацией?",
+        "options": [
+            "Чтобы избежать неудачных и непредсказуемых генераций (а также уменьшить количество артефактов вроде лишних рук и смазанности).",
+            "Без заданного стиля модель NovelAI v4.5 снижает детализацию с 25 шагов до минимальной и ухудшает разрешение.",
+            "Без указания стиля бот игнорирует сохранённую внешность вашего персонажа из профиля."
+        ]
+    },
+    {
+        "q": "Какие стили поддерживает используемая Катей нейросеть и от чего зависит их стабильность?",
+        "options": [
+            "Стили конкретных художников, аниме и игр (например, Genshin Impact, Nekopara); стабильность зависит от того, сколько артов с ними изучила нейросеть.",
+            "Только классическую живопись XIX века и базовое аниме; стабильность зависит от длины вашего описания.",
+            "Любые стили, описанные своими словами на русском языке; стабильность зависит от выбранного формата кадра."
+        ]
+    },
+    {
+        "q": "Как лучше всего описать постоянную внешность персонажа в /студия?",
+        "options": [
+            "Описать внешность ёмко и по делу, не приписывая детали, которые не нужны нейросети в обычных сценах (ситуативные вещи лучше писать в сам промт по ситуации).",
+            "Заполнить описание на весь лимит сообщения Telegram, добавив биографию, манеры и все скрытые особенности тела.",
+            "Указать только характер и эмоциональный настрой героя, оставив детали внешности на усмотрение нейросети."
+        ]
+    },
+    {
+        "q": "Почему не нужно прописывать лишние или скрытые детали (например, особенности тела под одеждой) в полную постоянную внешность?",
+        "options": [
+            "Это может вызывать картинки, которые не соответствуют тому, что вы хотите — нейросеть будет пытаться впихнуть эти детали даже туда, где они не нужны.",
+            "Скрытые подробности автоматически активируют цензурный фильтр, и запрос будет отклонён с ошибкой.",
+            "Подробная внешность перегружает промпт, из-за чего бот перестаёт учитывать стиль художника."
+        ]
+    },
+    {
+        "q": "Что именно точно нужно описывать при настройке постоянной внешности персонажа?",
+        "options": [
+            "Только постоянные видимые внешние черты: пол, возраст, точный цвет и причёску волос, цвет глаз, заметные черты лица, телосложение и привычную одежду.",
+            "Психологический портрет, привычки, страхи и социальный статус персонажа в ролевой.",
+            "Только теги окружения, освещения и ракурса камеры, чтобы каждый арт выглядел в единой атмосфере."
+        ]
+    },
+    {
+        "q": "В чём главное отличие «Режима ИИ» от «Прямого режима» в студии?",
+        "options": [
+            "В «Режиме ИИ» вы пишете запрос обычным текстом (и Катя может сцензурировать жёсткие запросы), а в «Прямом режиме» сами пишете промпт на английском языке через запятую.",
+            "«Режим ИИ» позволяет генерировать арты прямо в общем чате, а «Прямой режим» работает только в личных сообщениях с ботом.",
+            "«Режим ИИ» работает только с вертикальным форматом артов, а «Прямой режим» открывает доступ к горизонтальному и квадратному."
+        ]
+    },
+    {
+        "q": "Можно ли сгенерировать то, что вы обсуждали в переписке с Катей (например, дизайн платья), и что нужно не забывать проверять перед генерацией?",
+        "options": [
+            "Да, можно обсудить вещь с Катей и попросить сгенерировать; перед генерацией важно не забывать проверять свой текущий режим в /студия.",
+            "Нет, генерация работает только через отдельное описание в /арт без учёта истории диалога.",
+            "Да, но для этого обязательно предварительно загрузить фотографию-референс в «Прямом режиме»."
+        ]
+    }
+]
+
+
+def load_art_quiz_data():
+    if not os.path.exists(ART_QUIZ_FILE):
+        return {"passed": {}, "cooldowns": {}, "in_progress": {}}
+    try:
+        with open(ART_QUIZ_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            data.setdefault("passed", {})
+            data.setdefault("cooldowns", {})
+            data.setdefault("in_progress", {})
+            return data
+    except Exception as e:
+        print("Ошибка загрузки art_quiz.json:", e)
+        return {"passed": {}, "cooldowns": {}, "in_progress": {}}
+
+
+def save_art_quiz_data(data):
+    try:
+        with open(ART_QUIZ_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("Ошибка сохранения art_quiz.json:", e)
+
+
+def has_passed_art_quiz(tg_user_id):
+    data = load_art_quiz_data()
+    return str(tg_user_id) in data.get("passed", {})
+
+
+def get_art_quiz_cooldown_left(tg_user_id):
+    data = load_art_quiz_data()
+    until = data.get("cooldowns", {}).get(str(tg_user_id), 0)
+    left = until - time.time()
+    return max(0, int(left))
+
+
+def format_wait_duration(seconds):
+    hours = seconds // 3600
+    mins = (seconds % 3600) // 60
+    secs = seconds % 60
+    if hours > 0:
+        return f"{hours} ч. {mins} мин."
+    if mins > 0:
+        return f"{mins} мин. {secs} сек."
+    return f"{secs} сек."
+
+
+async def send_art_quiz_gate(message, context, tg_user_id, is_private):
+    """Проверяет блокировку и отправляет приглашение на экзамен в ЛС (или сразу стартовый экран в ЛС)."""
+    left = get_art_quiz_cooldown_left(tg_user_id)
+    if left > 0:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📖 Читать руководство по генерациям", url=ART_GUIDE_TELEGRAPH_URL)]
+        ])
+        await message.reply_text(
+            f"// *Хмурит брови и захлопывает альбом с эскизами*\n"
+            f"Вы недавно провалили экзамен по художественной части, милая! "
+            f"Ступайте внимательно перечитывать руководство, а следующая попытка откроется через <b>{format_wait_duration(left)}</b>.",
+            reply_markup=kb,
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+        return
+
+    if not is_private:
+        bot_uname = context.bot.username
+        rows = []
+        if bot_uname:
+            rows.append([InlineKeyboardButton("📝 Пройти экзамен в ЛС", url=f"https://t.me/{bot_uname}?start=art_quiz")])
+        rows.append([InlineKeyboardButton("📖 Прочитать руководство", url=ART_GUIDE_TELEGRAPH_URL)])
+        await message.reply_text(
+            "// 🎨 Прежде чем пользоваться командой <code>/студия</code> и генерировать арты, вы обязаны изучить руководство и сдать короткий экзамен у меня <b>в личных сообщениях (ЛС)</b>!\n\n"
+            "<i>Нажмите на кнопку ниже, чтобы перейти ко мне в ЛС и начать тест (если ещё не нажимали /start в боте — обязательно нажмите).</i>",
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+    else:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📝 Начать экзамен", callback_data=f"aq:start:{tg_user_id}")],
+            [InlineKeyboardButton("📖 Сначала прочитать статью", url=ART_GUIDE_TELEGRAPH_URL)]
+        ])
+        await message.reply_text(
+            "// 🎨 <b>Художественный экзамен перед допуском к кистям</b>\n\n"
+            "Чтобы не тратить драгоценные генерации впустую, вам предстоит ответить на <b>11 вопросов</b> по руководству.\n"
+            "⚠️ <i>Внимание: при первой же ошибке экзамен прервётся, и пересдать его можно будет только через <b>3 часа</b>!</i>",
+            reply_markup=kb,
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+
+
+def build_art_quiz_question_view(tg_user_id, q_idx):
+    q_data = ART_QUIZ_QUESTIONS[q_idx]
+    total = len(ART_QUIZ_QUESTIONS)
+    order = [0, 1, 2]
+    random.shuffle(order)
+    letters = ["А", "Б", "В"]
+
+    lines = [
+        f"🎨 <b>Экзамен по генерациям | Вопрос {q_idx + 1} из {total}</b>",
+        "│────────✤────────│",
+        f"<b>{html.escape(q_data['q'])}</b>\n"
+    ]
+    btn_row = []
+    for pos, orig_idx in enumerate(order):
+        letter = letters[pos]
+        lines.append(f"<b>{letter})</b> {html.escape(q_data['options'][orig_idx])}\n")
+        btn_row.append(InlineKeyboardButton(f"Выбрать {letter}", callback_data=f"aq:ans:{q_idx}:{orig_idx}:{tg_user_id}"))
+
+    text_out = "\n".join(lines)
+    return text_out, InlineKeyboardMarkup([btn_row])
 ART_ASPECT_RATIOS = {
     "portrait": ("2:3", "Портрет (2:3)"),
     "landscape": ("3:2", "Пейзаж (3:2)"),
@@ -3596,6 +3802,13 @@ def pick_outfit_reaction(answer, caption=""):
     return None
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type == "private" and context.args and context.args[0] == "art_quiz":
+        uid = update.effective_user.id
+        if has_passed_art_quiz(uid):
+            await update.message.reply_text("// ✨ Вы уже успешно сдали художественный экзамен! Можете смело пользоваться командами /студия, /арт и /нарисуй.")
+            return
+        await send_art_quiz_gate(update.message, context, uid, is_private=True)
+        return
     await update.message.reply_text("// Я Екатерина II. Готова помочь вам в нашей ролевой. Нажмите /help чтобы увидеть все команды.")
 
 async def send_long_message(message, text):
@@ -4007,8 +4220,93 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("// Ошибка: персонаж не найден.")
         return
 
+    # 1.1 ЭКЗАМЕН ПО ХУДОЖЕСТВЕННОЙ ЧАСТИ (CALLBACKS)
+    if action_prefix == "aq":
+        if update.effective_chat.type != "private":
+            await query.edit_message_text("// Экзамен можно проходить только у меня в личных сообщениях (ЛС)!")
+            return
+
+        sub = parts[1]
+        if has_passed_art_quiz(clicker_user_id):
+            await query.edit_message_text("// ✨ Вы уже сдали этот экзамен! Доступ к /студия и /арт полностью открыт.")
+            return
+
+        left = get_art_quiz_cooldown_left(clicker_user_id)
+        if left > 0:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📖 Читать руководство", url=ART_GUIDE_TELEGRAPH_URL)]
+            ])
+            await query.edit_message_text(
+                f"// ⏳ Пересдача пока закрыта! Возвращайтесь через <b>{format_wait_duration(left)}</b>, а пока перечитайте руководство.",
+                reply_markup=kb,
+                parse_mode="HTML",
+                disable_web_page_preview=True
+            )
+            return
+
+        q_db = load_art_quiz_data()
+        uid_key = str(clicker_user_id)
+
+        if sub == "start":
+            q_db["in_progress"][uid_key] = 0
+            save_art_quiz_data(q_db)
+            q_text, q_markup = build_art_quiz_question_view(clicker_user_id, 0)
+            await query.edit_message_text(q_text, reply_markup=q_markup, parse_mode="HTML")
+            return
+
+        if sub == "ans":
+            q_idx = int(parts[2])
+            orig_idx = int(parts[3])
+            expected_q = q_db.get("in_progress", {}).get(uid_key)
+
+            if expected_q is None or expected_q != q_idx:
+                await query.edit_message_text(
+                    "// Этот вопрос уже устарел. Нажмите кнопку ниже, чтобы начать экзамен заново.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 Начать экзамен", callback_data=f"aq:start:{clicker_user_id}")]])
+                )
+                return
+
+            if orig_idx == 0:
+                next_q = q_idx + 1
+                if next_q >= len(ART_QUIZ_QUESTIONS):
+                    q_db["in_progress"].pop(uid_key, None)
+                    q_db["cooldowns"].pop(uid_key, None)
+                    q_db["passed"][uid_key] = time.time()
+                    save_art_quiz_data(q_db)
+                    await query.edit_message_text(
+                        "// 🎉 <b>Браво! Экзамен сдан блестяще!</b>\n\n"
+                        "Теперь вам полностью открыты команды <code>/студия</code>, <code>/арт</code> и <code>/нарисуй</code>.\n"
+                        "💡 <i>Не забудьте первым делом заглянуть в <code>/студия</code> и выбрать себе стиль рисования!</i>",
+                        parse_mode="HTML"
+                    )
+                else:
+                    q_db["in_progress"][uid_key] = next_q
+                    save_art_quiz_data(q_db)
+                    q_text, q_markup = build_art_quiz_question_view(clicker_user_id, next_q)
+                    await query.edit_message_text(q_text, reply_markup=q_markup, parse_mode="HTML")
+            else:
+                q_db["in_progress"].pop(uid_key, None)
+                q_db["cooldowns"][uid_key] = time.time() + ART_QUIZ_COOLDOWN_SECONDS
+                save_art_quiz_data(q_db)
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📖 Читать руководство", url=ART_GUIDE_TELEGRAPH_URL)]
+                ])
+                await query.edit_message_text(
+                    f"// ❌ <b>Ответ неверный (вопрос {q_idx + 1} из {len(ART_QUIZ_QUESTIONS)})!</b>\n\n"
+                    f"*Императрица строго указывает веером на учебник*\n"
+                    f"Вы явно пропустили этот момент в инструкции. Отправляйтесь читать руководство на Telegraph и возвращайтесь на пересдачу через <b>3 часа</b>!",
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
+                )
+            return
+
     # СТУДИЯ ВНЕШНОСТИ ПЕРСОНАЖА (CALLBACKS)
     if action_prefix == "studio":
+        if not has_passed_art_quiz(clicker_user_id):
+            await query.edit_message_text("// 🎨 Доступ к студии закрыт! Сначала пройдите экзамен по генерациям у меня в ЛС.")
+            return
+
         sub = parts[1]
         target_uid, char_idx, char = find_active_char_location(user_id_str, clicker_user_id)
         if not char:
@@ -4947,6 +5245,10 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # КОМАНДА /студия (/studio) — НАСТРОЙКА АРТ-ПРОФИЛЯ
     # ==========================
     if lower in ["/студия", "/studio", "катя студия", "катя, студия"]:
+        if not has_passed_art_quiz(sender_user_id):
+            await send_art_quiz_gate(update.message, context, sender_user_id, is_private)
+            return
+
         target_uid, char_idx, char = find_active_char_location(user_id, sender_user_id)
         if not char:
             await update.message.reply_text("// У вас пока нет сохранённых персонажей. Создайте анкету командой /новая_анкета.")
@@ -5263,6 +5565,10 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     if is_art_cmd or is_context_art:
+        if not has_passed_art_quiz(sender_user_id):
+            await send_art_quiz_gate(update.message, context, sender_user_id, is_private)
+            return
+
         art_query = ""
         if is_art_cmd:
             for pfx in art_prefixes:
@@ -5358,6 +5664,29 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 print(f"Не удалось продублировать арт в ЛС {sender_user_id} (возможно, не нажимал /start в ЛС):", e)
         return
 
+    # ==========================
+    # КОМАНДА /сброс_теста (СБРОС ЭКЗАМЕНА И 3-ЧАСОВОГО КД ДЛЯ АДМИНОВ)
+    # ==========================
+    if lower.startswith("/сброс_теста"):
+        if not is_admin(sender_user_id):
+            await update.message.reply_text("// Команда доступна только модераторам.")
+            return
+        arg = text[len("/сброс_теста"):].strip()
+        if update.message.reply_to_message or arg:
+            t_tg_id, _, t_uname, t_fname = resolve_target_user_from_message(update, arg, chat_id)
+        else:
+            t_tg_id, t_uname, t_fname = sender_user_id, (username or ""), first_name
+        if not t_tg_id:
+            await update.message.reply_text("// Игрок не найден.")
+            return
+        q_db = load_art_quiz_data()
+        uid_k = str(t_tg_id)
+        q_db["passed"].pop(uid_k, None)
+        q_db["cooldowns"].pop(uid_k, None)
+        q_db["in_progress"].pop(uid_k, None)
+        save_art_quiz_data(q_db)
+        await update.message.reply_text(f"// 🔄 Статус и 3-часовой таймер художественного экзамена для ID <code>{t_tg_id}</code> сброшены!", parse_mode="HTML")
+        return
     # ==========================
     # КОМАНДА /репорт (/report)
     # ==========================
