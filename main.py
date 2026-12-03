@@ -2,6 +2,7 @@ import itertools
 import re
 import io
 import json
+import copy
 import base64
 import random
 import time
@@ -13,9 +14,11 @@ import threading
 import logging
 import html
 import urllib.parse
+from contextlib import asynccontextmanager
 import httpx
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from PIL import Image
+from supabase import create_client, Client
 
 from telegram import (
     Update,
@@ -24,6 +27,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReactionTypeEmoji,
 )
+from telegram.constants import ChatAction
 from telegram.error import NetworkError, TimedOut, Conflict, TelegramError
 from telegram.ext import (
     Application,
@@ -46,6 +50,8 @@ from config import (
     MODEL_LITE,
     OWNER_ID,
     ROLE_OWNER_ID,
+    SUPABASE_URL,
+    SUPABASE_KEY,
 )
 from errors import (
     QUOTA_ERROR,
@@ -85,6 +91,7 @@ REPORT_DEVELOPER_ID = 727703718
 OWNER_IDS = {OWNER_ID, ROLE_OWNER_ID}
 BASE_ADMIN_IDS = [OWNER_ID, ROLE_OWNER_ID, 727703718, 5714213307]
 ADMIN_IDS = list(BASE_ADMIN_IDS)
+BACKGROUND_TASKS = set()
 
 # ==========================
 # Фоновый веб-сервер для Render (Health Check & Anti-Sleep)
@@ -137,10 +144,138 @@ if not GEMINI_KEYS:
 keys = itertools.cycle(GEMINI_KEYS)
 
 # ==========================
-# Директория постоянного хранения
+# Директория постоянного хранения и Supabase (bot_kv)
 # ==========================
 
 PERSISTENT_DIR = '/data' if os.path.exists('/data') else ('data' if os.path.exists('data') else '.')
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
+_KV_CACHE = {}
+
+def _kv_load(key, default_factory, local_file=None):
+    if key in _KV_CACHE:
+        return copy.deepcopy(_KV_CACHE[key])
+
+    if supabase:
+        try:
+            res = supabase.table("bot_kv").select("data").eq("key", key).execute()
+            if res.data and len(res.data) > 0:
+                val = res.data[0].get("data")
+                _KV_CACHE[key] = val
+                return copy.deepcopy(val)
+        except Exception as e:
+            print(f"Ошибка загрузки {key} из Supabase:", e)
+
+    if local_file and os.path.exists(local_file):
+        try:
+            with open(local_file, "r", encoding="utf-8") as f:
+                val = json.load(f)
+            _kv_save(key, val, local_file)
+            return copy.deepcopy(val)
+        except Exception as e:
+            print(f"Ошибка миграции {local_file}:", e)
+
+    val = default_factory()
+    _KV_CACHE[key] = copy.deepcopy(val)
+    return val
+
+def _kv_save(key, data, local_file=None):
+    _KV_CACHE[key] = copy.deepcopy(data)
+    if supabase:
+        try:
+            supabase.table("bot_kv").upsert({"key": key, "data": data}).execute()
+        except Exception as e:
+            print(f"Ошибка сохранения {key} в Supabase:", e)
+
+    if local_file:
+        try:
+            with open(local_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+# ==========================
+# Статус «печатает...» и отправка составных сообщений
+# ==========================
+
+@asynccontextmanager
+async def keep_typing(bot, chat_id):
+    """Показывает в чате статус «печатает...» на всё время генерации ответа."""
+    stop_event = asyncio.Event()
+
+    async def _typing_loop():
+        while not stop_event.is_set():
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                continue
+
+    task = asyncio.create_task(_typing_loop())
+    try:
+        yield
+    finally:
+        stop_event.set()
+        try:
+            await task
+        except Exception:
+            pass
+
+async def send_katya_split_reply(update_msg, bot, chat_id, answer, allow_split=True):
+    """Отправляет ответ Кати; если внутри две мысли (через ||| или пустую строку), шлёт их двумя отдельными сообщениями."""
+    if not answer:
+        return
+
+    if not allow_split or "<blockquote" in answer.lower() or len(answer) > 3800:
+        if len(answer) > 4000:
+            await send_long_html(update_msg, answer)
+        else:
+            try:
+                await update_msg.reply_text(answer, parse_mode="HTML")
+            except Exception:
+                await update_msg.reply_text(answer)
+        return
+
+    parts = []
+    if "|||" in answer:
+        raw_parts = [p.strip() for p in answer.split("|||") if p.strip()]
+        if len(raw_parts) >= 2:
+            parts = [raw_parts[0], "\n\n".join(raw_parts[1:])] if len(raw_parts) > 3 else raw_parts
+    else:
+        raw_parts = [p.strip() for p in re.split(r'\n\s*\n', answer) if p.strip()]
+        is_list = any(re.match(r'^(\d+\.|[•\-\*])\s', p) for p in raw_parts[1:]) if len(raw_parts) > 1 else False
+        if len(raw_parts) >= 2 and not is_list:
+            parts = [raw_parts[0], "\n\n".join(raw_parts[1:])]
+
+    if len(parts) <= 1:
+        try:
+            await update_msg.reply_text(answer, parse_mode="HTML")
+        except Exception:
+            await update_msg.reply_text(answer)
+        return
+
+    has_rp_prefix = parts[0].startswith("//")
+    for idx, part in enumerate(parts):
+        if idx > 0 and has_rp_prefix and not part.startswith("//"):
+            part = "// " + part
+
+        if idx == 0:
+            try:
+                await update_msg.reply_text(part, parse_mode="HTML")
+            except Exception:
+                await update_msg.reply_text(part)
+        else:
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            except Exception:
+                pass
+            try:
+                await bot.send_message(chat_id=chat_id, text=part, parse_mode="HTML")
+            except Exception:
+                await bot.send_message(chat_id=chat_id, text=part)
 
 # ==========================
 # Управление динамическими администраторами
@@ -152,25 +287,17 @@ DYNAMIC_ADMIN_IDS = []
 
 def load_admins():
     global DYNAMIC_ADMIN_IDS, ADMIN_IDS
-    try:
-        with open(ADMINS_FILE, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, list):
-                DYNAMIC_ADMIN_IDS = [int(x) for x in loaded]
-            else:
-                DYNAMIC_ADMIN_IDS = []
-    except Exception:
+    loaded = _kv_load("admins", list, ADMINS_FILE)
+    if isinstance(loaded, list):
+        DYNAMIC_ADMIN_IDS = [int(x) for x in loaded]
+    else:
         DYNAMIC_ADMIN_IDS = []
     ADMIN_IDS = list(dict.fromkeys(BASE_ADMIN_IDS + DYNAMIC_ADMIN_IDS))
 
 def save_admins():
     global ADMIN_IDS
     ADMIN_IDS = list(dict.fromkeys(BASE_ADMIN_IDS + DYNAMIC_ADMIN_IDS))
-    try:
-        with open(ADMINS_FILE, "w", encoding="utf-8") as f:
-            json.dump(DYNAMIC_ADMIN_IDS, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Ошибка сохранения admins.json:", e)
+    _kv_save("admins", DYNAMIC_ADMIN_IDS, ADMINS_FILE)
 
 def is_admin(tg_user_id):
     return int(tg_user_id) in ADMIN_IDS
@@ -624,25 +751,54 @@ def save_character_object(user_id, char_obj):
             ACTIVE_CHARACTER[user_id] = char_obj
 
 # ==========================
-# СЕКРЕТНЫЕ АДМИНИСТРАТИВНЫЕ ДИРЕКТИВЫ ПОВЕДЕНИЯ
+# СЕКРЕТНЫЕ АДМИНИСТРАТИВНЫЕ ДИРЕКТИВЫ ПОВЕДЕНИЯ (Supabase: directives)
 # ==========================
 
 DIRECTIVES_FILE_NAME = "directives.json"
 DIRECTIVES_FILE = os.path.join(PERSISTENT_DIR, DIRECTIVES_FILE_NAME)
 
 ADMIN_DIRECTIVES = {}
+_DIRECTIVES_DB_KEYS = set()
+
+def save_directives():
+    global _DIRECTIVES_DB_KEYS
+    if supabase:
+        try:
+            removed_keys = _DIRECTIVES_DB_KEYS - set(ADMIN_DIRECTIVES.keys())
+            for rk in removed_keys:
+                supabase.table("directives").delete().eq("target_key", rk).execute()
+            if ADMIN_DIRECTIVES:
+                rows = [{"target_key": k, "directive": v} for k, v in ADMIN_DIRECTIVES.items()]
+                supabase.table("directives").upsert(rows).execute()
+            _DIRECTIVES_DB_KEYS = set(ADMIN_DIRECTIVES.keys())
+        except Exception as e:
+            print("Ошибка сохранения directives в Supabase:", e)
+
+    try:
+        with open(DIRECTIVES_FILE, "w", encoding="utf-8") as f:
+            json.dump(ADMIN_DIRECTIVES, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 def load_directives():
-    global ADMIN_DIRECTIVES
+    global ADMIN_DIRECTIVES, _DIRECTIVES_DB_KEYS
+    if supabase:
+        try:
+            res = supabase.table("directives").select("target_key, directive").execute()
+            if res.data:
+                ADMIN_DIRECTIVES = {row["target_key"]: row["directive"] for row in res.data}
+                _DIRECTIVES_DB_KEYS = set(ADMIN_DIRECTIVES.keys())
+                return
+        except Exception as e:
+            print("Ошибка загрузки directives из Supabase:", e)
+
     try:
         with open(DIRECTIVES_FILE, "r", encoding="utf-8") as f:
             ADMIN_DIRECTIVES = json.load(f)
     except Exception:
         ADMIN_DIRECTIVES = {}
-
-def save_directives():
-    with open(DIRECTIVES_FILE, "w", encoding="utf-8") as f:
-        json.dump(ADMIN_DIRECTIVES, f, ensure_ascii=False, indent=2)
+    if ADMIN_DIRECTIVES and supabase:
+        save_directives()
 
 load_directives()
 
@@ -914,26 +1070,21 @@ ART_QUIZ_QUESTIONS = [
 
 
 def load_art_quiz_data():
-    if not os.path.exists(ART_QUIZ_FILE):
-        return {"passed": {}, "cooldowns": {}, "in_progress": {}}
-    try:
-        with open(ART_QUIZ_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            data.setdefault("passed", {})
-            data.setdefault("cooldowns", {})
-            data.setdefault("in_progress", {})
-            return data
-    except Exception as e:
-        print("Ошибка загрузки art_quiz.json:", e)
-        return {"passed": {}, "cooldowns": {}, "in_progress": {}}
+    data = _kv_load(
+        "art_quiz",
+        lambda: {"passed": {}, "cooldowns": {}, "in_progress": {}},
+        ART_QUIZ_FILE,
+    )
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("passed", {})
+    data.setdefault("cooldowns", {})
+    data.setdefault("in_progress", {})
+    return data
 
 
 def save_art_quiz_data(data):
-    try:
-        with open(ART_QUIZ_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Ошибка сохранения art_quiz.json:", e)
+    _kv_save("art_quiz", data, ART_QUIZ_FILE)
 
 
 def has_passed_art_quiz(tg_user_id):
@@ -1445,7 +1596,6 @@ PROMPT: ultra-detailed english prompt separated by commas
 
     clean_raw = re.sub(r'```[a-zA-Z]*\s*', '', raw).replace('```', '').strip()
 
-    # Основной надёжный парсинг: TITLE: ... / PROMPT: ...
     m_title = re.search(r'(?im)^\s*TITLE\s*:\s*(.+)$', clean_raw)
     m_prompt = re.search(r'(?ims)^\s*PROMPT\s*:\s*(.+)$', clean_raw)
     if m_prompt:
@@ -1456,7 +1606,6 @@ PROMPT: ultra-detailed english prompt separated by commas
         if nai_prompt:
             return title, nai_prompt, None
 
-    # Запасной парсинг, если модель всё же ответила JSON
     try:
         m = re.search(r'\{[\s\S]*\}', clean_raw)
         if m:
@@ -1756,37 +1905,61 @@ async def generate_roleplay_advice(user_query, active_char, user_id, chat_id):
     return ans
 
 # ==========================
-# База данных бизнесов Петербурга
+# База данных бизнесов Петербурга (Supabase: businesses)
 # ==========================
 
 BUSINESSES_FILE_NAME = "businesses.json"
 BUSINESSES_FILE = os.path.join(PERSISTENT_DIR, BUSINESSES_FILE_NAME)
 
-if PERSISTENT_DIR == '/data':
-    local_path = BUSINESSES_FILE_NAME
-    if not os.path.exists(local_path) and os.path.exists(f"data/{BUSINESSES_FILE_NAME}"):
-        local_path = f"data/{BUSINESSES_FILE_NAME}"
-        
-    if not os.path.exists(BUSINESSES_FILE) and os.path.exists(local_path):
-        try:
-            shutil.copy(local_path, BUSINESSES_FILE)
-            print(f"Файл {BUSINESSES_FILE_NAME} успешно перенесен на вечный диск!")
-        except Exception as e:
-            print(f"Ошибка переноса {BUSINESSES_FILE_NAME}: {e}")
-
 CITY_BUSINESSES = []
+
+def save_businesses():
+    if supabase:
+        try:
+            supabase.table("businesses").upsert({"id": 1, "data": CITY_BUSINESSES}).execute()
+            supabase.table("businesses").delete().neq("id", 1).execute()
+        except Exception as e:
+            print("Ошибка сохранения businesses в Supabase:", e)
+
+    try:
+        with open(BUSINESSES_FILE, "w", encoding="utf-8") as f:
+            json.dump(CITY_BUSINESSES, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 def load_businesses():
     global CITY_BUSINESSES
+    if supabase:
+        try:
+            res = supabase.table("businesses").select("*").execute()
+            if res.data:
+                rows_sorted = sorted(res.data, key=lambda r: r.get("id", 0))
+                if len(rows_sorted) == 1 and isinstance(rows_sorted[0].get("data"), list):
+                    CITY_BUSINESSES = rows_sorted[0]["data"]
+                else:
+                    collected = []
+                    for r in rows_sorted:
+                        d = r.get("data")
+                        if isinstance(d, list):
+                            collected.extend(d)
+                        elif isinstance(d, dict) and d:
+                            collected.append(d)
+                    CITY_BUSINESSES = collected
+                return
+        except Exception as e:
+            print("Ошибка загрузки businesses из Supabase:", e)
+
+    local_path = BUSINESSES_FILE
+    if not os.path.exists(local_path) and os.path.exists(f"data/{BUSINESSES_FILE_NAME}"):
+        local_path = f"data/{BUSINESSES_FILE_NAME}"
     try:
-        with open(BUSINESSES_FILE, "r", encoding="utf-8") as f:
+        with open(local_path, "r", encoding="utf-8") as f:
             CITY_BUSINESSES = json.load(f)
     except FileNotFoundError:
         CITY_BUSINESSES = []
 
-def save_businesses():
-    with open(BUSINESSES_FILE, "w", encoding="utf-8") as f:
-        json.dump(CITY_BUSINESSES, f, ensure_ascii=False, indent=2)
+    if CITY_BUSINESSES and supabase:
+        save_businesses()
 
 load_businesses()
 
@@ -1800,18 +1973,11 @@ USERS_META = {}
 
 def load_users_meta():
     global USERS_META
-    try:
-        with open(USERS_META_FILE, "r", encoding="utf-8") as f:
-            USERS_META = json.load(f)
-    except Exception:
-        USERS_META = {}
+    loaded = _kv_load("users_meta", dict, USERS_META_FILE)
+    USERS_META = loaded if isinstance(loaded, dict) else {}
 
 def save_users_meta():
-    try:
-        with open(USERS_META_FILE, "w", encoding="utf-8") as f:
-            json.dump(USERS_META, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Ошибка сохранения users_meta.json:", e)
+    _kv_save("users_meta", USERS_META, USERS_META_FILE)
 
 load_users_meta()
 
@@ -1995,47 +2161,71 @@ def build_registry_businesses_page(owner_id, page=0):
         InlineKeyboardButton("❌ Закрыть", callback_data=f"reg:close:{owner_id}")
     ])
     return text, InlineKeyboardMarkup(kb_rows)
-
 # ==========================
-# ХРАНИЛИЩЕ И ЛОГИКА ИМПЕРСКОЙ ГАЗЕТЫ
+# ХРАНИЛИЩЕ И ЛОГИКА ИМПЕРСКОЙ ГАЗЕТЫ (Supabase: gazette)
 # ==========================
 
 GAZETTE_FILE_NAME = "gazette.json"
 GAZETTE_FILE = os.path.join(PERSISTENT_DIR, GAZETTE_FILE_NAME)
+GAZETTE_CACHE = None
 
-def load_gazette_data():
-    if not os.path.exists(GAZETTE_FILE):
-        return {
-            "gazette_chat_id": None,
-            "last_pinned_msg_id": None,
-            "last_auto_issue_date": None,
-            "pending_ads": {},
-            "approved_ads": [],
-            "archive": []
-        }
-    try:
-        with open(GAZETTE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        print("Ошибка загрузки gazette.json:", e)
-        return {
-            "gazette_chat_id": None,
-            "last_pinned_msg_id": None,
-            "last_auto_issue_date": None,
-            "pending_ads": {},
-            "approved_ads": [],
-            "archive": []
-        }
+def _default_gazette_dict():
+    return {
+        "gazette_chat_id": None,
+        "last_pinned_msg_id": None,
+        "last_auto_issue_date": None,
+        "pending_ads": {},
+        "approved_ads": [],
+        "archive": []
+    }
 
 def save_gazette_data(data):
+    global GAZETTE_CACHE
+    GAZETTE_CACHE = copy.deepcopy(data)
+    if supabase:
+        try:
+            supabase.table("gazette").upsert({"id": 1, "data": data}).execute()
+        except Exception as e:
+            print("Ошибка сохранения gazette в Supabase:", e)
     try:
         with open(GAZETTE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Ошибка сохранения gazette.json:", e)
+    except Exception:
+        pass
+
+def load_gazette_data():
+    global GAZETTE_CACHE
+    if GAZETTE_CACHE is not None:
+        return copy.deepcopy(GAZETTE_CACHE)
+
+    if supabase:
+        try:
+            res = supabase.table("gazette").select("data").eq("id", 1).execute()
+            if res.data and len(res.data) > 0 and isinstance(res.data[0].get("data"), dict):
+                data = res.data[0]["data"]
+                for k, v in _default_gazette_dict().items():
+                    data.setdefault(k, copy.deepcopy(v))
+                GAZETTE_CACHE = data
+                return copy.deepcopy(GAZETTE_CACHE)
+        except Exception as e:
+            print("Ошибка загрузки gazette из Supabase:", e)
+
+    if os.path.exists(GAZETTE_FILE):
+        try:
+            with open(GAZETTE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for k, v in _default_gazette_dict().items():
+                data.setdefault(k, copy.deepcopy(v))
+            save_gazette_data(data)
+            return copy.deepcopy(GAZETTE_CACHE)
+        except Exception as e:
+            print("Ошибка загрузки gazette.json:", e)
+
+    GAZETTE_CACHE = _default_gazette_dict()
+    return copy.deepcopy(GAZETTE_CACHE)
 
 # ==========================
-# ХРАНИЛИЩЕ И ЛОГИКА ЛИЧНЫХ ДНЕЙ РОЖДЕНИЯ
+# ХРАНИЛИЩЕ И ЛОГИКА ЛИЧНЫХ ДНЕЙ РОЖДЕНИЯ (Supabase: bot_kv)
 # ==========================
 
 BIRTHDAYS_FILE_NAME = "birthdays.json"
@@ -2052,26 +2242,15 @@ MAX_DAYS_IN_MONTH = {
 }
 
 def load_birthdays_data():
-    if not os.path.exists(BIRTHDAYS_FILE):
-        return {"users": {}, "pinned": {}}
-    try:
-        with open(BIRTHDAYS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if "users" not in data:
-                data["users"] = {}
-            if "pinned" not in data:
-                data["pinned"] = {}
-            return data
-    except Exception as e:
-        print("Ошибка загрузки birthdays.json:", e)
-        return {"users": {}, "pinned": {}}
+    data = _kv_load("birthdays", lambda: {"users": {}, "pinned": {}}, BIRTHDAYS_FILE)
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("users", {})
+    data.setdefault("pinned", {})
+    return data
 
 def save_birthdays_data(data):
-    try:
-        with open(BIRTHDAYS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Ошибка сохранения birthdays.json:", e)
+    _kv_save("birthdays", data, BIRTHDAYS_FILE)
 
 def format_birthday_date(day, month):
     return f"{day} {MONTHS_GENITIVE_BDAY[month]}"
@@ -2414,6 +2593,7 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
     prompt = f"""
 Ты — главный редактор газеты «Санкт-Петербургские Ведомости» в 1838 году.
 Сгенерируй изысканный, атмосферный и богатый информацией еженедельный номер газеты за дата-штамп: {date_str}.
+ОБЯЗАТЕЛЬНО уложись в 2800–3500 символов целиком, чтобы весь выпуск красиво поместился в одно сообщение!
 
 🗓️ ТЕКУЩАЯ ДАТА, ВРЕМЯ И СЕЗОН В РЕАЛЬНОМ МИРЕ: {date_season_info}. 
 ПОГОДА И АТМОСФЕРА ГАЗЕТЫ ДОЛЖНЫ СТРОГО СООТВЕТСТВОВАТЬ ЭТОЙ ДАТЕ И СЕЗОНУ В ПЕТЕРБУРГЕ 1838 ГОДА!
@@ -2422,7 +2602,7 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
 {ads_text}
 
 СТРОГИЕ ПРАВИЛА СОДЕРЖАНИЯ:
-1. ПОГОДА: Напиши ПОДРОБНЫЙ ПОДНЕВНЫЙ ПРОГНОЗ ПОГОДЫ на всю неделю (Понедельник, Вторник, Среда, Четверг, Пятница, Суббота, Воскресенье) с колоритом Петербурга 1838 года и строго по текущей дате и сезону ({date_season_info}).
+1. ПОГОДА: Напиши ПОДНЕВНЫЙ ПРОГНОЗ ПОГОДЫ на всю неделю (Понедельник, Вторник, Среда, Четверг, Пятница, Суббота, Воскресенье) с колоритом Петербурга 1838 года и строго по текущей дате и сезону ({date_season_info}).
 2. ИГРОКИ: КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО придумывать любые факты, слухи или события про реальных игроков! Всё, что касается игроков — находится ТОЛЬКО в разделе одобренных объявлений выше.
 3. БЕЗ ЗАКОНОВ: КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать про указы, законы, реформы и политику правительства.
 4. НОВОСТИ И КРИМИНАЛ: Все новости должны быть ИСКЛЮЧИТЕЛЬНО про вымышленных НПС.
@@ -2450,7 +2630,7 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
 {ads_text}
 7. 👗 <b>Столичный вестник моды:</b> (Заметка про фасоны, ткани и стили 1838 года с учетом текущей даты и сезона: {date_season_info}).
 
-ТЕХНИЧЕСКОЕ ТАБУ: Используй ТОЛЬКО разрешенные теги Telegram: <i>, <b>, <u>, <s>, <strong>, <blockquote>. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать теги <h1>-<h6>, <p>, <div>, <span>, <br> и стили style="".
+ТЕХНИЧЕСКОЕ ТАБУ: Используй ТОЛЬКО разрешенные теги Telegram: <i>, <b>, <u>, <s>, <strong>, <blockquote>. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать теги <h1>-<h6>, <p>, <div>, <span>, <br>, <ul>, <li> и стили style="".
 """
     try:
         gazette_text, err_msg = await generate_gemini_text_safe(prompt, model_name=MODEL_SMART)
@@ -2459,12 +2639,13 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
         if not gazette_text:
             return False, "ИИ не сгенерировал текст газеты."
 
-        gazette_text = re.sub(r'</?h[1-6]\s*[^>]*>', '', gazette_text)
-        gazette_text = re.sub(r'</?p\s*[^>]*>', '\n\n', gazette_text)
-        gazette_text = re.sub(r'<br\s*/?>', '\n', gazette_text)
-        gazette_text = re.sub(r'</?div\s*[^>]*>', '\n', gazette_text)
-        gazette_text = re.sub(r'</?span\s*[^>]*>', '', gazette_text)
-        gazette_text = re.sub(r'\n{3,}', '\n\n', gazette_text)
+        gazette_text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', gazette_text)
+        gazette_text = re.sub(r'</?(?:h[1-6]|div|span|ul|ol)\s*[^>]*>', '', gazette_text, flags=re.IGNORECASE)
+        gazette_text = re.sub(r'<li\s*[^>]*>', '• ', gazette_text, flags=re.IGNORECASE)
+        gazette_text = re.sub(r'</li>', '\n', gazette_text, flags=re.IGNORECASE)
+        gazette_text = re.sub(r'</?p\s*[^>]*>', '\n\n', gazette_text, flags=re.IGNORECASE)
+        gazette_text = re.sub(r'<br\s*/?>', '\n', gazette_text, flags=re.IGNORECASE)
+        gazette_text = re.sub(r'\n{3,}', '\n\n', gazette_text).strip()
 
         last_pinned = g_data.get("last_pinned_msg_id")
         if last_pinned:
@@ -2473,13 +2654,30 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
             except Exception as e:
                 print("Не удалось открепить старую газету:", e)
 
-        sent_msg = await bot.send_message(chat_id=chat_to_send, text=gazette_text, parse_mode="HTML")
-        
-        try:
-            await bot.pin_chat_message(chat_id=chat_to_send, message_id=sent_msg.message_id)
-            g_data["last_pinned_msg_id"] = sent_msg.message_id
-        except Exception as e:
-            print("Не удалось закрепить новую газету:", e)
+        if len(gazette_text) <= 4000:
+            try:
+                sent_msg = await bot.send_message(chat_id=chat_to_send, text=gazette_text, parse_mode="HTML")
+            except TelegramError as html_err:
+                print("Ошибка HTML при отправке газеты, отправляю текстом:", html_err)
+                sent_msg = await bot.send_message(chat_id=chat_to_send, text=re.sub(r'<[^>]+>', '', gazette_text)[:4000])
+        else:
+            sent_msg = None
+            for idx_c in range(0, len(gazette_text), 3500):
+                chunk = gazette_text[idx_c:idx_c + 3500]
+                msg_part = f"<blockquote expandable>{chunk}</blockquote>" if "<blockquote" not in chunk else chunk
+                try:
+                    m = await bot.send_message(chat_id=chat_to_send, text=msg_part, parse_mode="HTML")
+                except TelegramError:
+                    m = await bot.send_message(chat_id=chat_to_send, text=re.sub(r'<[^>]+>', '', chunk))
+                if idx_c == 0:
+                    sent_msg = m
+
+        if sent_msg:
+            try:
+                await bot.pin_chat_message(chat_id=chat_to_send, message_id=sent_msg.message_id)
+                g_data["last_pinned_msg_id"] = sent_msg.message_id
+            except Exception as e:
+                print("Не удалось закрепить новую газету:", e)
 
         g_data["approved_ads"] = []
 
@@ -2502,20 +2700,26 @@ async def publish_weekly_gazette(bot, target_chat_id=None):
 
 async def scheduled_monday_gazette_loop(app):
     """Надёжный фоновый планировщик газеты: каждый понедельник с 09:00 МСК (не чаще 1 раза в день)."""
+    warned_missing_chat = None
     while True:
         try:
             now_msk = get_msk_now()
             today_str = now_msk.strftime("%Y-%m-%d")
             if now_msk.weekday() == 0 and now_msk.hour >= 9:
                 g_data = load_gazette_data()
-                if g_data.get("last_auto_issue_date") != today_str and g_data.get("gazette_chat_id"):
+                if not g_data.get("gazette_chat_id"):
+                    if warned_missing_chat != today_str:
+                        print("[Газета] Понедельник >= 09:00 МСК, но gazette_chat_id не привязан (/чат_газеты)!")
+                        warned_missing_chat = today_str
+                elif g_data.get("last_auto_issue_date") != today_str:
                     print("Запуск планового автовыпуска понедельничной газеты...")
-                    ok, _ = await publish_weekly_gazette(app.bot)
+                    ok, err_info = await publish_weekly_gazette(app.bot)
                     if ok:
                         g_data = load_gazette_data()
                         g_data["last_auto_issue_date"] = today_str
                         save_gazette_data(g_data)
                     else:
+                        print("[Газета] Ошибка автовыпуска:", err_info)
                         await asyncio.sleep(300)
         except Exception as e:
             print("Ошибка в фоновом планировщике газеты:", e)
@@ -2553,8 +2757,13 @@ async def post_init(application: Application) -> None:
     except Exception as e:
         print("Не удалось установить меню команд:", e)
 
-    asyncio.create_task(scheduled_monday_gazette_loop(application))
-    asyncio.create_task(scheduled_birthday_loop(application))
+    for coro in (
+        scheduled_monday_gazette_loop(application),
+        scheduled_birthday_loop(application),
+    ):
+        task = asyncio.create_task(coro)
+        BACKGROUND_TASKS.add(task)
+        task.add_done_callback(BACKGROUND_TASKS.discard)
 
 # ==========================
 # Глобальный обработчик сетевых и непредвиденных ошибок
@@ -2676,7 +2885,7 @@ ALL_ACHIEVEMENTS = {
     "Хроничар светских перемен": "Успешно добавить в анкету персонажа любые статусы",
     "Эстет городских трущоб и балов": "Сгенерировать ролевые события в разных темах",
     "Повелитель вееров и реплик": "Написать суммарно реплик в диалоге с ботом",
-    "Таинственный незнакомец": "Сменить активного персонажа",
+    "Таинственный незнакоц": "Сменить активного персонажа",
     "Путник ночных дорог": "Сгенерировать ролевое событие в ночное время суток",
     "Именитый гильдеец": "Зарегистрировать собственное заведение в Петербурге"
 }
@@ -3046,7 +3255,6 @@ def apply_duel_result(target_user_id, result_type, opponent_name, duration, end_
     save_characters(target_user_id, chars)
     ACTIVE_CHARACTER[target_user_id] = active_char
     return unlocked
-
 MEMORY_LIMIT = 50
 WAITING_CHARACTER = {}
 ACTIVE_CHARACTER = {}
@@ -3159,6 +3367,7 @@ async def ask_katya_image(images, text, user_id, username=None):
         f"🗓️ ФОНОВАЯ ОБСТАНОВКА И СЕЗОН (1838 ГОД): {season_info}. Учитывай сезонность, петербургскую погоду и моду 1838 года!",
         "Внутренний канон ролевой вселенной:\n" + LORE,
         "🏰 ГЛОБАЛЬНЫЙ СВЕТСКИЙ РЕЕСТР ПЕТЕРБУРГА:\n" + society_registry,
+        "ЖИВОЙ ФОРМАТ ОБЩЕНИЯ: Если хочешь отправить две короткие реплики подряд (например, сначала вердикт/взгляд, а вторым сообщением — комментарий), раздели их строкой ||| или пустой строкой.",
         "Ты — императрица Екатерина II. Твоя задача — оценивать любые присылаемые изображения с высоты своего императорского вкуса и эпохи 1838 года.\n\n"
         "ПРАВИЛА ОЦЕНКИ:\n"
         "1. ЕСЛИ ПРИСЛАН НАРЯД/ПЛАТЬЕ: Оценивай строго по шаблону с одной из фраз в самом начале: «Нет, нельзя.», «Да, можно.», «Скорее да, но с оговорками.» или «Да, но с оговоркой.». Будь остроумна, но великодушна.\n"
@@ -3235,7 +3444,7 @@ async def ask_katya_image(images, text, user_id, username=None):
     history.append(f"Пользователь отправил изображение ({len(images)} шт.).")
     if text:
         history.append("Подпись: " + text)
-    history.append("Катя: " + answer)
+    history.append("Катя: " + answer.replace("|||", "\n\n"))
 
     await update_visual_memory(images, text, user_id)
     save_memory()
@@ -3714,6 +3923,7 @@ async def ask_katya(text, user_id, username=None):
         f"🗓️ ФОНОВЫЕ ЗНАНИЯ О МИРЕ (1838 ГОД): {season_info}. Это твое внутреннее знание об обстановке, погоде и времени суток. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО называть дату, год, день недели или время суток сама по себе, если пользователь прямо не спросил: «Какое сегодня число/время?»",
         "ПРАВИЛО ИСТОРИЧЕСКОЙ ТОЧНОСТИ: Если тебя спрашивают о реальных исторических фактах, датах, законах или персоналиях — сначала дай ТОЧНЫЙ прямой исторический факт (год, факты, суть), а затем добавь краткий царский комментарий в своем стиле. Не увиливай от исторических справок!",
         "УМЕНИЕ СТАВИТЬ РЕАКЦИИ: Ты умеешь ставить эмодзи-реакции в Telegram на сообщения собеседников (система делает это за тебя). Если тебя просят поставить реакцию — отвечай в образе (создательнице и внуку Пику соглашайся с радостью и теплом, остальным — по настроению), но никогда не говори, что технически не умеешь этого.",
+        "ЖИВОЙ ФОРМАТ ОБЩЕНИЯ: Если хочешь отправить собеседнику две отдельные реплики подряд (как в живом чате — например, сначала короткую эмоцию или действие, а затем основную мысль), раздели их строкой ||| или пустой строкой (не злоупотребляй этим в обычных коротких ответах).",
         "Внутренний канон мира:\n" + LORE,
         "🏰 ГЛОБАЛЬНЫЙ СВЕТСКИЙ РЕЕСТР ПЕТЕРБУРГА:\n" + society_registry,
         "Отвечай как в живом разговоре, глубоко погружаясь в атмосферу XIX века. Будь величественной, ироничной, мудрой и снисходительной.",
@@ -3772,16 +3982,14 @@ async def ask_katya(text, user_id, username=None):
         answer = "// " + answer
 
     history.append("Пользователь: " + text)
-    history.append("Катя: " + answer)
+    history.append("Катя: " + answer.replace("|||", "\n\n"))
 
     if should_remember(text):
         history.append("ВАЖНЫЙ ФАКТ: " + text)
 
     await compress_memory(user_id)
     save_memory()
-    return answer
-
-# ==========================
+    return answer# ==========================
 # Telegram Handlers
 # ==========================
 
@@ -3872,7 +4080,9 @@ async def process_media_album_buffer(media_group_id, chat_id, user_id, username,
         if unlocked and target_msg:
             await target_msg.reply_text(f"// ✨ За ваше утонченное чувство стиля персонаж получает тайное достижение: <b>{', '.join(unlocked)}</b>!", parse_mode="HTML")
 
-    answer = await ask_katya_image(images, caption, user_id, username)
+    async with keep_typing(context.bot, chat_id):
+        answer = await ask_katya_image(images, caption, user_id, username)
+
     outfit_react = pick_outfit_reaction(answer, caption)
     if outfit_react and target_msg:
         try:
@@ -3880,10 +4090,11 @@ async def process_media_album_buffer(media_group_id, chat_id, user_id, username,
         except Exception as e:
             print("Не удалось поставить реакцию на альбом:", e)
 
+    is_err = answer in {QUOTA_ERROR, NO_KEY_ERROR, REGION_ERROR, SERVER_ERROR, UNKNOWN_ERROR}
     if target_msg:
-        await target_msg.reply_text(answer)
+        await send_katya_split_reply(target_msg, context.bot, chat_id, answer, allow_split=not is_err)
     else:
-        await context.bot.send_message(chat_id=chat_id, text=answer)
+        await context.bot.send_message(chat_id=chat_id, text=answer.replace("|||", "\n\n"))
 
 async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик фото: студия внешности, фото-промптер, одиночные фото и альбомы."""
@@ -3918,7 +4129,8 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
             file = await context.bot.get_file(photo.file_id)
             pil_img = Image.open(io.BytesIO(await file.download_as_bytearray())).convert("RGB")
 
-            desc, err = await describe_character_photo_for_art(pil_img)
+            async with keep_typing(context.bot, chat_id):
+                desc, err = await describe_character_photo_for_art(pil_img)
             try:
                 await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
             except Exception:
@@ -3965,7 +4177,8 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         working_msg = await update.message.reply_text("// Изучаю детали на фото и составляю подробный промпт для NovelAI V4.5... 🔍✍️")
-        title, nai_prompt, err = await generate_novelai_prompt_from_photo(pil_img, caption)
+        async with keep_typing(context.bot, chat_id):
+            title, nai_prompt, err = await generate_novelai_prompt_from_photo(pil_img, caption)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
         except Exception:
@@ -4037,7 +4250,9 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if unlocked:
             await update.message.reply_text(f"// ✨ За ваше утонченное чувство стиля персонаж получает тайное достижение: <b>{', '.join(unlocked)}</b>!", parse_mode="HTML")
 
-    answer = await ask_katya_image(image, caption, user_id, username)
+    async with keep_typing(context.bot, chat_id):
+        answer = await ask_katya_image(image, caption, user_id, username)
+
     outfit_react = pick_outfit_reaction(answer, caption)
     if outfit_react:
         try:
@@ -4045,7 +4260,8 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print("Не удалось поставить реакцию на фото:", e)
 
-    await update.message.reply_text(answer)
+    is_err = answer in {QUOTA_ERROR, NO_KEY_ERROR, REGION_ERROR, SERVER_ERROR, UNKNOWN_ERROR}
+    await send_katya_split_reply(update.message, context.bot, chat_id, answer, allow_split=not is_err)
 
 async def convert_character_sheet(text):
     prompt = """
@@ -4330,9 +4546,7 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             char_idx = int(parts[2])
             chars = get_characters(target_uid)
             if 0 <= char_idx < len(chars):
-                db = load_characters()
-                db[target_uid + "_active"] = char_idx
-                save_characters(target_uid, chars)
+                set_active_character(target_uid, char_idx)
                 ACTIVE_CHARACTER[target_uid] = chars[char_idx]
                 char = chars[char_idx]
                 ensure_studio_defaults(char)
@@ -4937,7 +5151,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"// Кручу колесо судьбы для <b>{char.get('name')}</b>... Вестовые уже в пути! 📜", parse_mode="HTML")
 
         char_info = json.dumps(participants, ensure_ascii=False)
-        event_result, is_success, is_duel_conflict = await generate_roleplay_event(char_info, theme_str)
+        async with keep_typing(context.bot, chat_id):
+            event_result, is_success, is_duel_conflict = await generate_roleplay_event(char_info, theme_str)
 
         unlocked = []
         if is_success: unlocked += check_character_achievements(user_id_str, char, "luck_success", 1)
@@ -4967,7 +5182,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         active_char = ACTIVE_CHARACTER.get(user_id_str) or (chars[0] if chars else None)
         
         await query.edit_message_text("// Открываю старинные светские трактаты и составляю наставление... 📜")
-        advice_res = await generate_roleplay_advice(user_query, active_char, user_id_str, chat_id)
+        async with keep_typing(context.bot, chat_id):
+            advice_res = await generate_roleplay_advice(user_query, active_char, user_id_str, chat_id)
         await send_long_html(query.message, advice_res)
         return
 
@@ -5054,7 +5270,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mily = get_mily(chosen_char)
                 await query.edit_message_text(f"// Перо скрипит по бумаге, {mily}, составляю послание от лица {chosen_char.get('name')}... ✍️")
                 
-                answer = await rewrite_letter_command_with_char(letter_query, chosen_char)
+                async with keep_typing(context.bot, chat_id):
+                    answer = await rewrite_letter_command_with_char(letter_query, chosen_char)
                 unlocked = check_character_achievements(user_id_str, chosen_char, "letters_written", 1)
                 save_character_object(user_id_str, chosen_char)
                 
@@ -5093,7 +5310,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("group_letter_query", None)
                 mily = get_mily(chosen_char)
                 await query.edit_message_text(f"// Перо быстро скользит по пергаменту, {mily}, составляю групповые послания... ✍️")
-                answer = await generate_group_letters_command_with_char(existing_query, chosen_char)
+                async with keep_typing(context.bot, chat_id):
+                    answer = await generate_group_letters_command_with_char(existing_query, chosen_char)
                 await send_raw_long_message(query.message, answer)
             else:
                 context.user_data["group_letter_step"] = "content"
@@ -5277,7 +5495,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         working_msg = await update.message.reply_text("// Изучаю фото по вашему описанию и составляю подробный промпт для NovelAI V4.5... 🔍✍️")
-        title, nai_prompt, err = await generate_novelai_prompt_from_photo(pil_img, text)
+        async with keep_typing(context.bot, chat_id):
+            title, nai_prompt, err = await generate_novelai_prompt_from_photo(pil_img, text)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
         except Exception:
@@ -5464,7 +5683,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             char = chars[char_idx]
             cur_app = char.get("art_appearance") or char.get("appearance", "")
             working_msg = await update.message.reply_text("// Вношу правки во внешность персонажа через ИИ... ✒️")
-            updated, err = await edit_art_appearance_with_ai(cur_app, text)
+            async with keep_typing(context.bot, chat_id):
+                updated, err = await edit_art_appearance_with_ai(cur_app, text)
             try:
                 await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
             except Exception:
@@ -5522,7 +5742,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         working_msg = await update.message.reply_text(f"// Минутку, {mily}, я сейчас сама всё поищу и проверю... 🌐")
 
-        answer_text, sources, err = await ask_gemini_with_web_search(search_query, user_id=user_id)
+        async with keep_typing(context.bot, chat_id):
+            answer_text, sources, err = await ask_gemini_with_web_search(search_query, user_id=user_id)
 
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
@@ -5593,9 +5814,10 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             replied_txt = ""
             if update.message.reply_to_message:
                 replied_txt = update.message.reply_to_message.text or update.message.reply_to_message.caption or ""
-            img_bytes, eng_prompt, err = await generate_katya_art_from_context(
-                art_query or "нарисуй то, что мы сейчас обсуждали", user_id, replied_text=replied_txt, active_char=active_char
-            )
+            async with keep_typing(context.bot, chat_id):
+                img_bytes, eng_prompt, err = await generate_katya_art_from_context(
+                    art_query or "нарисуй то, что мы сейчас обсуждали", user_id, replied_text=replied_txt, active_char=active_char
+                )
             used_names = []
         else:
             if not art_query.strip():
@@ -5613,9 +5835,10 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
                 return
 
-            img_bytes, eng_prompt, used_names, err = await generate_katya_art(
-                art_query, active_char=active_char, chat_id=chat_id
-            )
+            async with keep_typing(context.bot, chat_id):
+                img_bytes, eng_prompt, used_names, err = await generate_katya_art(
+                    art_query, active_char=active_char, chat_id=chat_id
+                )
 
         if active_char:
             t_uid, t_cidx, _ = find_active_char_location(user_id, sender_user_id)
@@ -5687,6 +5910,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_art_quiz_data(q_db)
         await update.message.reply_text(f"// 🔄 Статус и 3-часовой таймер художественного экзамена для ID <code>{t_tg_id}</code> сброшены!", parse_mode="HTML")
         return
+
     # ==========================
     # КОМАНДА /репорт (/report)
     # ==========================
@@ -5877,7 +6101,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label = f"@{t_uname}" if t_uname else f'<a href="tg://user?id={tg_id}">{html.escape(t_fname)}</a>'
         if inline_sheet and len(inline_sheet) > 15:
             working_msg = await update.message.reply_text(f"// Оформляю новую анкету для {label}... ✒️", parse_mode="HTML")
-            char = await convert_character_sheet(inline_sheet)
+            async with keep_typing(context.bot, chat_id):
+                char = await convert_character_sheet(inline_sheet)
             ensure_katya_relationship(char, tg_id)
             add_character(target_uid, char)
             try:
@@ -6205,7 +6430,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         active_char = ACTIVE_CHARACTER.get(user_id) or (chars[0] if chars else None)
         
         working_msg = await update.message.reply_text("// Открываю старинные светские трактаты и составляю наставление... 📜")
-        advice_res = await generate_roleplay_advice(user_query, active_char, user_id, chat_id)
+        async with keep_typing(context.bot, chat_id):
+            advice_res = await generate_roleplay_advice(user_query, active_char, user_id, chat_id)
         
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
@@ -6268,7 +6494,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         g_data = load_gazette_data()
         g_data["gazette_chat_id"] = chat_id
         save_gazette_data(g_data)
-        await update.message.reply_text("// Официальный чат для публикации Имперской Газеты успешно привязан! 📰")
+        await update.message.reply_text("// Официальный чат для публикации Имперской Газеты успешно привязан и сохранён в базе! 📰")
         return
 
     ad_step = context.user_data.get("ad_step")
@@ -6370,7 +6596,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         
         working_msg = await update.message.reply_text("// Печатные станки типографии пущены в ход, верстаем свежий номер... 📰")
-        ok, msg_res = await publish_weekly_gazette(context.bot, target_chat_id=chat_id)
+        async with keep_typing(context.bot, chat_id):
+            ok, msg_res = await publish_weekly_gazette(context.bot, target_chat_id=chat_id)
         
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
@@ -6456,7 +6683,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/добавить_админа", "/удалить_админа", "/админы",
         "/репорт", "/report", "/дуэль_исход", "/дуэль_сброс",
         "/поиск", "/search", "/арт", "/art", "/нарисуй", "/draw", "/студия", "/studio",
-        "/мои_персонажи", "/персонажи", "/my_chars", "/помощь", "/help"
+        "/мои_персонажи", "/персонажи", "/my_chars", "/помощь", "/help", "/сброс_теста"
     ]
     
     is_command = any(lower.startswith(cmd) for cmd in valid_commands)
@@ -6522,7 +6749,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         t_tg_id = admin_target.get("tg_id")
         context.user_data.pop("admin_add_sheet_target", None)
         working_msg = await update.message.reply_text(f"// Оформляю новую анкету для {t_label}... ✒️", parse_mode="HTML")
-        char = await convert_character_sheet(text)
+        async with keep_typing(context.bot, chat_id):
+            char = await convert_character_sheet(text)
         ensure_katya_relationship(char, t_tg_id)
         add_character(t_uid, char)
         try:
@@ -6732,7 +6960,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mily = get_mily(owner_char)
         working_msg = await update.message.reply_text(f"// Составляю реестровую запись и подбираю изысканный ассортимент для «{b_name}», {mily}... ✒️")
 
-        assortment = await generate_business_assortment(b_name, b_type, b_status, owner_char.get("name"))
+        async with keep_typing(context.bot, chat_id):
+            assortment = await generate_business_assortment(b_name, b_type, b_status, owner_char.get("name"))
 
         new_biz = {
             "name": b_name,
@@ -6903,7 +7132,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ach2 = apply_duel_result(p2_id, p2_res, p1_name, duration, end_time_str)
 
         working_msg = await update.message.reply_text("// Лейб-медики спешат к барьеру, Екатерина выносит дуэльный вердикт... 🩸")
-        verdict_text, injury_name = await generate_duel_verdict_and_injury(winner_name, loser_name, duel_posts)
+        async with keep_typing(context.bot, chat_id):
+            verdict_text, injury_name = await generate_duel_verdict_and_injury(winner_name, loser_name, duel_posts)
         
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
@@ -7072,7 +7302,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mily = get_mily(active_char)
         working_msg = await update.message.reply_text(f"// Вношу исправления в архивы двора для {active_char.get('name')}, {mily}... ✒️")
         
-        updated_char = await edit_character_sheet_with_ai(active_char, text)
+        async with keep_typing(context.bot, chat_id):
+            updated_char = await edit_character_sheet_with_ai(active_char, text)
         
         all_chars = get_characters(user_id)
         for i, c in enumerate(all_chars):
@@ -7209,7 +7440,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if letter_query:
             context.user_data.pop("letter_step", None)
             working_msg = await update.message.reply_text(f"// Перо скрипит по бумаге, составляю послание от лица НПС ({npc_info})... ✍️")
-            answer = await rewrite_letter_command_with_char(letter_query, npc_char)
+            async with keep_typing(context.bot, chat_id):
+                answer = await rewrite_letter_command_with_char(letter_query, npc_char)
             try: await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
             except Exception: pass
 
@@ -7243,7 +7475,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chosen_char = chars[idx] if 0 <= idx < len(chars) else None
 
         working_msg = await update.message.reply_text("// Перо скрипит по бумаге, составляю послание... ✍️")
-        answer = await rewrite_letter_command_with_char(text, chosen_char)
+        async with keep_typing(context.bot, chat_id):
+            answer = await rewrite_letter_command_with_char(text, chosen_char)
         try: await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
         except Exception: pass
 
@@ -7298,7 +7531,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("group_letter_step", None)
             context.user_data.pop("group_letter_query", None)
             working_msg = await update.message.reply_text(f"// Составляю групповые послания от НПС ({npc_info})... ✍️")
-            answer = await generate_group_letters_command_with_char(existing_query, npc_char)
+            async with keep_typing(context.bot, chat_id):
+                answer = await generate_group_letters_command_with_char(existing_query, npc_char)
             try: await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
             except Exception: pass
             await send_raw_long_message(update.message, answer)
@@ -7321,7 +7555,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chosen_char = chars[idx] if 0 <= idx < len(chars) else None
 
         working_msg = await update.message.reply_text(f"// Составляю групповые послания... ✍️")
-        answer = await generate_group_letters_command_with_char(text, chosen_char)
+        async with keep_typing(context.bot, chat_id):
+            answer = await generate_group_letters_command_with_char(text, chosen_char)
         try: await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
         except Exception: pass
 
@@ -7351,7 +7586,8 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if WAITING_CHARACTER.get(user_id):
-        char = await convert_character_sheet(text)
+        async with keep_typing(context.bot, chat_id):
+            char = await convert_character_sheet(text)
         ensure_katya_relationship(char, sender_user_id)
         add_character(user_id, char)
         WAITING_CHARACTER.pop(user_id, None)
@@ -7505,14 +7741,11 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raw_reply_text = update.message.reply_to_message.text.replace("//", "").strip()
         text_with_context = f"[Это ответ на твою реплику: \"{raw_reply_text}\"]\n\n{text}"
 
-    answer = await ask_katya(text_with_context, user_id, username)
-    if len(answer) > 4000:
-        await send_long_html(update.message, answer)
-    else:
-        try:
-            await update.message.reply_text(answer, parse_mode="HTML")
-        except Exception:
-            await update.message.reply_text(answer)
+    async with keep_typing(context.bot, chat_id):
+        answer = await ask_katya(text_with_context, user_id, username)
+
+    is_err = answer in {QUOTA_ERROR, NO_KEY_ERROR, REGION_ERROR, SERVER_ERROR, UNKNOWN_ERROR}
+    await send_katya_split_reply(update.message, context.bot, chat_id, answer, allow_split=not is_err)
 
     all_chat_achievements = list(set(unlocked_msgs + unlocked_replies + unlocked_night))
     if all_chat_achievements and active_char:
@@ -7530,7 +7763,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ==========================
     # АНАЛИЗ ДИАЛОГОВ: СТАТУСЫ/СЛУХИ + ЖИВЫЕ ОТНОШЕНИЯ + РЕАКЦИИ КАТИ
     # ==========================
-    analysis_res = await analyze_dialogue_for_status_and_relationship(text, answer, user_id)
+    analysis_res = await analyze_dialogue_for_status_and_relationship(text, answer.replace("|||", "\n\n"), user_id)
     reaction_emoji = analysis_res.get("reaction") if isinstance(analysis_res, dict) else None
     if reaction_emoji:
         try:
@@ -7615,5 +7848,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
