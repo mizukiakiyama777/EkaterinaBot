@@ -166,7 +166,7 @@ OWNER_IDS = {OWNER_ID, ROLE_OWNER_ID}
 BASE_ADMIN_IDS = [OWNER_ID, ROLE_OWNER_ID, 727703718, 5714213307]
 ADMIN_IDS = list(BASE_ADMIN_IDS)
 BACKGROUND_TASKS = set()
-_USER_LOCKS = {}
+_CHAT_LOCKS = {}
 ACTIVE_CHARACTER = {}
 
 
@@ -196,11 +196,11 @@ async def send_long_html(message, text_html, reply_markup=None):
                 print("Ошибка отправки чанка HTML:", e)
 
 
-def get_user_lock(user_id):
-    lock = _USER_LOCKS.get(user_id)
+def get_chat_lock(chat_id):
+    lock = _CHAT_LOCKS.get(chat_id)
     if lock is None:
         lock = asyncio.Lock()
-        _USER_LOCKS[user_id] = lock
+        _CHAT_LOCKS[chat_id] = lock
     return lock
 
 
@@ -3895,7 +3895,7 @@ async def process_media_album_buffer(media_group_id, chat_id, user_id, username,
         p_name = active_c.get("name", fallback_fn) if active_c else fallback_fn
         init_tg_id = target_msg.from_user.id if target_msg and target_msg.from_user else None
 
-        async with get_user_lock(user_id):
+        async with get_chat_lock(chat_id):
             async with keep_typing(context.bot, chat_id):
                 npc_post, translations, npcs_list, katya_ooc, err = await generate_npc_scene_response(
                     resolve_lore_chat_id(chat_id, load_gazette_data().get("gazette_chat_id")),
@@ -3920,7 +3920,7 @@ async def process_media_album_buffer(media_group_id, chat_id, user_id, username,
         if unlocked and target_msg:
             await target_msg.reply_text(f"// ✨ За ваше утонченное чувство стиля персонаж получает тайное достижение: <b>{', '.join(unlocked)}</b>!", parse_mode="HTML")
 
-    async with get_user_lock(user_id):
+    async with get_chat_lock(chat_id):
         async with keep_typing(context.bot, chat_id):
             answer = await ask_katya_image(images, caption, user_id, username)
 
@@ -3991,7 +3991,7 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         p_name = active_c.get("name", first_name) if active_c else first_name
         lore_chat_id = resolve_lore_chat_id(chat_id, load_gazette_data().get("gazette_chat_id"))
 
-        async with get_user_lock(user_id):
+        async with get_chat_lock(chat_id):
             async with keep_typing(context.bot, chat_id):
                 npc_post, translations, npcs_list, katya_ooc, err = await generate_npc_scene_response(
                     lore_chat_id, t_query.strip(), u_post.strip(), active_c, p_name,
@@ -4143,7 +4143,7 @@ async def photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if unlocked:
             await update.message.reply_text(f"// ✨ За ваше утонченное чувство стиля персонаж получает тайное достижение: <b>{', '.join(unlocked)}</b>!", parse_mode="HTML")
 
-    async with get_user_lock(user_id):
+    async with get_chat_lock(chat_id):
         async with keep_typing(context.bot, chat_id):
             answer = await ask_katya_image(image, caption, user_id, username)
 
