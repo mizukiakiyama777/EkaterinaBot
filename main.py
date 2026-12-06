@@ -350,7 +350,7 @@ async def send_katya_split_reply(update_msg, bot, chat_id, answer, allow_split=T
 
     full_text = f"{answer}{suffix}" if suffix else answer
 
-    if not allow_split or "<blockquote" in full_text.lower() or len(full_text) > 3800:
+    if not allow_split or "<blockquote" in answer.lower() or len(full_text) > 3800:
         if len(full_text) > 4000:
             await send_long_html(update_msg, full_text)
         else:
@@ -3743,7 +3743,10 @@ async def ask_katya(text, user_id, username=None, check_rules_mode=False):
 
     if not answer:
         answer = "// (Екатерина лишь изящно взмахнула веером и предпочла сменить тему разговора...)"
-
+# Вырезаем утечки системных мыслей нейросети на английском
+    answer = re.sub(r'^(?:Answering in-character|Thinking Process|I will answer|Here is the response)[^\n]*\n*', '', answer, flags=re.IGNORECASE).strip()
+    # Если нейросеть почему-то выдала в начале служебный блок в скобках
+    answer = re.sub(r'^\*?\((?:answering|in-character)[^)]*\)\*?\s*', '', answer, flags=re.IGNORECASE).strip()
     if not answer.startswith("//"):
         answer = "// " + answer
 

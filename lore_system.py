@@ -2033,7 +2033,7 @@ def execute_rp_rollback(chat_id, target_msg_id, target_text_fallback="", active_
 
 
 def format_rel_delta_footer(rel_deltas):
-    """Формирует плашку изменений отношения Екатерины II в конец сообщения."""
+    """Формирует плашку изменений отношения Екатерины II в цитате."""
     if not isinstance(rel_deltas, dict):
         return ""
 
@@ -2053,4 +2053,4 @@ def format_rel_delta_footer(rel_deltas):
     if not parts:
         return ""
 
-    return f"\n\n<i>📊 {' · '.join(parts)}</i>"
+    return f"\n\n<blockquote>📊 <b>Отношение:</b> {' · '.join(parts)}</blockquote>"
