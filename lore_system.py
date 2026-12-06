@@ -2002,4 +2002,55 @@ def execute_rp_rollback(chat_id, target_msg_id, target_text_fallback="", active_
         if target_msg_id and tag_prefix in s:
             removed = True
             continue
-        new_hist.appen
+        new_hist.append(item)
+
+    if not removed and target_text_fallback:
+        needle = target_text_fallback.strip()[:60]
+        if needle:
+            for idx in range(len(new_hist) - 1, -1, -1):
+                if needle in str(new_hist[idx]):
+                    new_hist.pop(idx)
+                    removed = True
+                    break
+
+    if removed:
+        USER_MEMORY[key] = new_hist
+        save_memory(key)
+        SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+
+    if active_duels_dict and target_text_fallback:
+        needle = target_text_fallback.strip()[:60]
+        if needle:
+            for d_data in active_duels_dict.values():
+                posts = d_data.get("posts", [])
+                for idx in range(len(posts) - 1, -1, -1):
+                    if needle in str(posts[idx]):
+                        posts.pop(idx)
+                        removed = True
+                        break
+
+    return removed
+
+
+def format_rel_delta_footer(rel_deltas):
+    """Формирует плашку изменений отношения Екатерины II в конец сообщения."""
+    if not isinstance(rel_deltas, dict):
+        return ""
+
+    fields = [
+        ("aff", "❤️ Симпатия"),
+        ("resp", "👑 Уважение"),
+        ("tr", "🔐 Доверие"),
+        ("gr", "⚡ Обида"),
+    ]
+    parts = []
+    for key, label in fields:
+        val = int(rel_deltas.get(key) or 0)
+        if val != 0:
+            sign = f"+{val}" if val > 0 else str(val)
+            parts.append(f"{label} {sign}")
+
+    if not parts:
+        return ""
+
+    return f"\n\n<i>📊 {' · '.join(parts)}</i>"
