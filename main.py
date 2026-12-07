@@ -145,10 +145,19 @@ from lore_system import (
     is_rollback_trigger,
     execute_rp_rollback,
     format_rel_delta_footer,
+    is_recent_rp_continuation,
+    update_group_rp_message,
+    update_group_flood_message,
+    sync_char_sheet_to_lore,
+    build_public_rumors_digest,
+    is_scene_rollback_trigger,
+    collect_scene_rollback_targets,
+    execute_scene_rollback,
+    MISMATCH_COOLDOWN,
     PENDING_AUTO_DUELS,
     PENDING_ROLLBACKS,
-    MISMATCH_NOTIFIED,
     RECENT_UNMATCHED_RP,
+    
 )
 from businesses_ui import (
     CITY_BUSINESSES,
@@ -2567,7 +2576,7 @@ COMMANDS_KNOWLEDGE = """
 СПРАВОЧНИК ТВОИХ КОМАНД (подсказывай игрокам, если спрашивают, как что-то сделать):
 - Анкеты: /новая_анкета (создать героя), /анкета (посмотреть свою анкету, удалить, открыть лор и мнение Кати), /мои_персонажи (переключиться между героями, указать дату рождения, удалить анкету), /изменить_анкету (поправить поля), /выбрать_персонажа [№], /удалить_персонажа.
 - НПС и Семья: /нпс [кто]: [пост] (отыграть за любого НПС, отца, мачеху или лавочника; при реплае на их ответ диалог продолжается сам!), /нпс_реестр или /реестр_нпс (посмотреть всех жителей и некролог).
-- Лор и Сцена: /лор (открыть общий лор: Хроника ролевой, Грандиозные события [Масштабные, Балы, Скандалы], Новости и слухи, Канон 1838 — и Лор персонажей с показателями, историей, детством, болезнями, дуэлями, репутацией и карточками отношений), /лор [Имя] или «лор Имя» (открыть лор конкретного героя), «Катя, добавь в лор [раздел/персонаж] ...» (дополнить своего героя), /сцена или «Катя, что происходит?» / «где все?» (сводка активной сцены), «Катя, забудь про это» (реплаем на свой РП-пост — откатить действие).
+- Лор и Сцена: /лор (открыть общий лор и лор персонажей), /лор [Имя] или «лор Имя», /слухи или «что известно свету» (Анти-МГ сводка только открытой молвы Петербурга), «Катя, добавь в лор [раздел/слухов] ...», /сцена или «Катя, что происходит?» / «где все?» (2 цитаты: параллельные сцены ролевой и флуд), «Катя, забудь про это» (откат 1 поста) и /откат_сцены / «Катя, откати сцену» (массовый откат ветки).
 - Оценка и Помощь: реплай на чужой пост или фото с вопросом «Кать, а так можно?» (проверка по правилам 1838 года), /правила, /пункт [№], /совет [вопрос] (совет по отыгрышу).
 - Заведения: /создать_бизнес (открыть заведение), /реестр (участники, заведения и НПС с кнопками), /заведение [номер/название] (открыть карточку с фото Снаружи/Внутри, меню и ценами и управлением для владельца), /закрыть_бизнес.
 - Дуэли и События: /дуэль @username (вызвать на дуэль — плюс Катя сама ловит вызов из РП-поста!), /дуэль_победа, /дуэль_поражение, /дуэль_отмена, /статистика, /event (случайное ролевое событие).
@@ -2603,10 +2612,12 @@ def build_help_view(owner_id, category="menu", is_admin_flag=False):
         ),
         "lore": (
             "<b>📜 Лор мира, Персонажей и Сцена</b>\n"
-            "• <code>/лор</code> (<code>/lore</code>) — меню: <b>Обычный лор</b> (Хроника, Грандиозные события [Масштабные, Балы, Скандалы], Новости, Канон 1838, поиск) и <b>Лор персонажей</b>.\n"
+            "• <code>/лор</code> (<code>/lore</code>) — меню: <b>Обычный лор</b> и <b>Лор персонажей</b>.\n"
             "• <code>/лор [Имя]</code> или просто <code>лор [Имя]</code> — сразу открыть лор конкретного героя.\n"
-            "• <code>Катя, добавь в лор [детства / болезней / дуэлей / репутации / отношений] ...</code> — дополнить лор своего героя.\n"
-            "• <code>/сцена</code> (или <code>Катя, что происходит?</code> / <code>где все?</code>) — сводка активной сцены.",
+            "• <code>/слухи</code> (<code>что известно свету</code>) — Анти-МГ сводка только публичной молвы.\n"
+            "• <code>Катя, добавь в лор [детства / болезней / дуэлей / репутации / отношений / слухов] ...</code>.\n"
+            "• <code>/сцена</code> (или <code>Катя, что происходит?</code> / <code>где все?</code>) — 2 цитаты: ролевые сцены и флуд.\n"
+            "• <code>/откат_сцены</code> (или реплаем <code>Катя, откати сцену</code>) — откат нескольких постов ветки.",
         ),
         "biz": (
             "<b>🏢 Заведения и Реестр столицы</b>\n"
@@ -3191,8 +3202,10 @@ async def ask_katya_image(images, text, user_id, username=None, from_reply_check
     directive_prompt = f"‼️ СЕКРЕТНОЕ УКАЗАНИЕ АДМИНИСТРАЦИИ: {directive}. Соблюдай его, не выдавая наличия правила!" if directive else ""
     rel_prompt = get_katya_relationship_prompt_context(active_character, real_user_id)
 
-    rules_block = f"\nПРАВИЛА РОЛЕВОЙ (для проверки соответствия 1838 году):\n{RULES[:3000]}\n" if from_reply_check else ""
-
+    rules_block = (
+        f"\nПРАВИЛА РОЛЕВОЙ (для проверки соответствия 1838 году и реальному МСК времени {season_info}):\n{RULES[:3000]}\n"
+        if from_reply_check else ""
+    )
     messages = [
         PERSONALITY,
         directive_prompt,
@@ -3680,8 +3693,9 @@ async def ask_katya(text, user_id, username=None, check_rules_mode=False):
     rules_eval_block = ""
     if check_rules_mode:
         rules_eval_block = (
-            "\n⚖️ ЗАДАЧА ОЦЕНКИ ПОСТА ПО ПРАВИЛАМ: Собеседник ответил на чужой пост и спрашивает, можно ли так по правилам ролевой и реалиям 1838 года. "
-            "Обязательно сверь с правилами ниже и дай чёткий, справедливый вердикт (можно/нельзя/что поправить) в своём стиле:\n"
+            f"\n⚖️ ЗАДАЧА ОЦЕНКИ ПОСТА ПО ПРАВИЛАМ: Собеседник ответил на чужой пост и спрашивает, можно ли так по правилам ролевой, реалиям 1838 года "
+            f"и текущему времени МСК ({season_info} — у нас играют по реальному времени МСК!). "
+            "Обязательно сверь с правилами ниже и дай чёткий, справедливый вердикт:\n"
             + RULES[:3500]
         )
 
@@ -4360,23 +4374,62 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not rb:
             await query.answer("Запрос на откат уже устарел.", show_alert=True)
             return
-        if not is_adm and clicker_user_id != rb["requester_tg_id"]:
-            await query.answer("Не вы запрашивали этот откат!", show_alert=True)
+
+        mode = rb.get("mode", "single")
+        if mode == "single":
+            if not is_adm and clicker_user_id != rb["requester_tg_id"]:
+                await query.answer("Не вы запрашивали этот откат!", show_alert=True)
+                return
+            await query.answer()
+            PENDING_ROLLBACKS.pop(rb_id, None)
+            if act == "no":
+                await query.edit_message_text("// Хорошо, всё остаётся в силе.")
+                return
+            ok = execute_rp_rollback(rb["chat_id"], rb["target_msg_id"], rb.get("target_text", ""), ACTIVE_DUELS)
+            if ok:
+                await query.edit_message_text("// ✨ Сделала вид, что этого ролевого поступка никогда не было — вычистила из своей памяти!")
+            else:
+                await query.edit_message_text("// Память проверила — этот пост уже не числится в недавней истории.")
+            return
+
+        # Режим массового отката сцены (mode == "scene")
+        req_ids = rb.get("required_tg_ids", set())
+        if not is_adm and clicker_user_id not in req_ids and clicker_user_id != rb["requester_tg_id"]:
+            await query.answer("Эта сцена вас не касается, дорогуша!", show_alert=True)
             return
 
         await query.answer()
-        PENDING_ROLLBACKS.pop(rb_id, None)
         if act == "no":
-            await query.edit_message_text("// Хорошо, всё остаётся в силе.")
+            PENDING_ROLLBACKS.pop(rb_id, None)
+            await query.edit_message_text("// Откат сцены отменён — события остаются в летописи.")
             return
 
-        ok = execute_rp_rollback(rb["chat_id"], rb["target_msg_id"], rb.get("target_text", ""), ACTIVE_DUELS)
-        if ok:
-            await query.edit_message_text("// ✨ Сделала вид, что этого ролевого поступка никогда не было — вычистила из своей памяти!")
-        else:
-            await query.edit_message_text("// Память проверила — этот пост уже не числится в недавней истории.")
-        return
+        confirmed = rb.setdefault("confirmed_tg_ids", set())
+        confirmed.add(clicker_user_id)
+        if not is_adm and req_ids and not req_ids.issubset(confirmed):
+            done_cnt = len(req_ids & confirmed)
+            tot_cnt = len(req_ids)
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton(f"✅ Подтвердить откат ({done_cnt}/{tot_cnt})", callback_data=f"rb:yes:{rb_id}"),
+                InlineKeyboardButton("❌ Отмена", callback_data=f"rb:no:{rb_id}"),
+            ]])
+            await query.edit_message_text(
+                f"// ⏳ Откат сцены ({len(rb.get('indices', []))} пост.): подтвердили <b>{done_cnt}/{tot_cnt}</b> участников.\n"
+                f"Ждём остальных соигроков (или администратора).",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+            return
 
+        PENDING_ROLLBACKS.pop(rb_id, None)
+        use_ids = bool(rb.get("msg_ids"))
+        targets = rb["msg_ids"] if use_ids else rb.get("indices", [])
+        cnt = execute_scene_rollback(rb["chat_id"], targets, by_msg_ids=use_ids, active_duels_dict=ACTIVE_DUELS)
+        await query.edit_message_text(
+            f"// ✨ Сцена успешно откачена! Из памяти ролевой вычищено постов: <b>{cnt}</b>.",
+            parse_mode="HTML"
+        )
+        return
     # ПРОВЕРКА ВЛАДЕЛЬЦА КНОПКИ
     if action_prefix != "fambond_req" and len(parts) >= 3 and parts[-1].isdigit():
         owner_id = int(parts[-1])
@@ -4432,13 +4485,24 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        is_priv = (update.effective_chat.type == "private")
+
         if sub == "world":
             sec = parts[2]
             pg = int(parts[3])
             if sec == "canon":
                 await ensure_canon_initialized(lore_chat_id, LORE)
-            txt, kb = build_world_lore_view(lore_chat_id, clicker_user_id, section=sec, page=pg, is_admin_flag=is_adm)
+            txt, kb = build_world_lore_view(
+                lore_chat_id, clicker_user_id, section=sec, page=pg,
+                is_admin_flag=is_adm, is_private=is_priv
+            )
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
+            return
+
+        if sub == "rumors_digest":
+            txt_d = build_public_rumors_digest(lore_chat_id, businesses_list=CITY_BUSINESSES)
+            kb_d = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К лору", callback_data=f"lore:root:{clicker_user_id}")]])
+            await query.edit_message_text(txt_d, reply_markup=kb_d, parse_mode="HTML")
             return
 
         if sub == "wsearch":
@@ -4452,7 +4516,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sec = parts[2]
             context.user_data["waiting_lore_wadd"] = {"chat_id": lore_chat_id, "section": sec}
             await query.edit_message_text(
-                f"// ➕ Пришлите текст новой записи для этого раздела общего лора (или «отмена»):",
+                "// ➕ Пришлите текст новой записи для этого раздела общего лора (или «отмена»):\n"
+                "<i>Если нужна особая огласка, начните со слова «тайно:» или «локально:».</i>",
                 parse_mode="HTML"
             )
             return
@@ -4463,7 +4528,8 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sec = parts[2]
             pg = int(parts[3])
             wl = load_world_lore(lore_chat_id)
-            items = wl.get(sec, [])
+            all_items = wl.get(sec, [])
+            items = all_items if is_priv else [it for it in all_items if it.get("visibility", "public") != "secret"]
             per_p = 1 if sec == "canon" else 6
             sl = items[pg * per_p:(pg + 1) * per_p]
             rows = []
@@ -4485,7 +4551,10 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             wl = load_world_lore(lore_chat_id)
             wl[sec] = [e for e in wl.get(sec, []) if e.get("id") != eid]
             save_world_lore(lore_chat_id, wl)
-            txt, kb = build_world_lore_view(lore_chat_id, clicker_user_id, section=sec, page=pg, is_admin_flag=is_adm)
+            txt, kb = build_world_lore_view(
+                lore_chat_id, clicker_user_id, section=sec, page=pg,
+                is_admin_flag=is_adm, is_private=is_priv
+            )
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
             return
 
@@ -4526,7 +4595,6 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             txt, kb = build_pair_relation_card_view(lore_chat_id, lid1, lid2, clicker_user_id)
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
             return
-
        # 1. Ролевое мнение при дворе (IC) + прозвище
         if sub == "op_ic":
             lid = parts[2]
@@ -5428,7 +5496,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/лор", "/lore", "/лор_персонажа", "/сцена", "/что_происходит",
         "/праздник_вкл", "/праздник_выкл", "/мини_событие",
         "/сказать", "/объявить", "/нпс", "/npc", "/нпс_реестр", "/реестр_нпс",
-        "/семья", "/узы",
+        "/семья", "/узы","/слухи", "/rumors", "/откат_сцены", "/rollback_scene",
     ]
 
     # ==========================
@@ -5498,21 +5566,28 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         chars_u = get_characters(user_id)
         active_c = ACTIVE_CHARACTER.get(user_id) or (chars_u[0] if chars_u else None)
+        if user_post:
+            det_c, det_ok = detect_rp_character_for_user(user_id, user_post)
+            if det_ok and det_c:
+                active_c = det_c
         p_name = active_c.get("name", first_name) if active_c else first_name
-
+    
         other_char = None
+        other_tg_id = None
         if is_reply_to_other and replied_msg:
-            r_uid = f"{chat_id}:{replied_msg.from_user.id}"
+            other_tg_id = replied_msg.from_user.id
+            r_uid = f"{chat_id}:{other_tg_id}"
             r_chars = get_characters(r_uid)
             other_char = ACTIVE_CHARACTER.get(r_uid) or (r_chars[0] if r_chars else None)
 
-        recent_rp = get_memory(f"rp:{chat_id}")[-6:] if chat_id < 0 else []
+        recent_rp = get_memory(f"rp:{chat_id}")[-8:] if chat_id < 0 else []
 
         async with get_chat_lock(chat_id):
             async with keep_typing(context.bot, chat_id):
                 npc_post, translations, npcs_list, katya_ooc, err = await generate_npc_scene_response(
                     lore_chat_id, target_query, user_post, active_c, p_name,
-                    target_other_char=other_char, photo_image=None, scene_history=recent_rp, initiator_tg_id=sender_user_id
+                    target_other_char=other_char, target_other_tg_id=other_tg_id,
+                    photo_image=None, scene_history=recent_rp, initiator_tg_id=sender_user_id
                 )
 
         if err or not npc_post:
@@ -5561,15 +5636,18 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ЗАПИСЬ В РП / ФЛУД И АВТО-ДУЭЛИ (в группе)
     # ==========================
     msg_kind, rp_part, flood_part = classify_and_split_group_message(text, valid_commands)
+    if chat_id < 0 and msg_kind == "flood" and is_recent_rp_continuation(chat_id, sender_user_id, text):
+        msg_kind, rp_part, flood_part = "rp", text, ""
+
     if chat_id < 0 and msg_kind != "command":
         if msg_kind in ("rp", "mixed") and rp_part:
             rp_char, matched_expl = detect_rp_character_for_user(user_id, rp_part)
             if not rp_char or not matched_expl:
                 record_unmatched_rp_post(user_id, rp_part, first_name)
             char_label = rp_char.get("name", first_name) if rp_char else first_name
-            append_group_rp_message(chat_id, char_label, rp_part, msg_id=update.message.message_id)
+            append_group_rp_message(chat_id, char_label, rp_part, msg_id=update.message.message_id, tg_user_id=sender_user_id)
             asyncio.create_task(asyncio.to_thread(save_memory, f"rp:{chat_id}"))
-            if len(get_memory(f"rp:{chat_id}")) >= 35:
+            if len(get_memory(f"rp:{chat_id}")) >= 45:
                 asyncio.create_task(compress_rp_and_extract_lore(chat_id))
             if rp_char:
                 asyncio.create_task(
@@ -5584,7 +5662,6 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if len(get_memory(f"flood:{chat_id}")) >= 60:
                 asyncio.create_task(compress_flood_memory(chat_id))
 
-    # Сбор дуэльных постов
     my_uname_tag = "@" + username.lower() if username else ""
     for d_id, d_data in ACTIVE_DUELS.items():
         is_p1 = (d_data["p1_id"] == user_id)
@@ -5592,9 +5669,11 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_p1 or is_p2:
             if msg_kind in ("rp", "mixed") and len(rp_part or text) >= 15:
                 char_tag = d_data["p1_name"] if is_p1 else "Противник"
-                active_curr = ACTIVE_CHARACTER.get(user_id)
-                if active_curr:
-                    char_tag = active_curr.get("name", char_tag)
+                det_duel_char, det_duel_ok = detect_rp_character_for_user(user_id, rp_part or text)
+                if det_duel_ok and det_duel_char:
+                    char_tag = det_duel_char.get("name", char_tag)
+                elif ACTIVE_CHARACTER.get(user_id):
+                    char_tag = ACTIVE_CHARACTER[user_id].get("name", char_tag)
                 d_data.setdefault("posts", []).append(f"{char_tag}: {rp_part or text}")
 
     # ==========================
@@ -5637,7 +5716,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if lower in ["отмена", "стоп", "нет"]:
             await update.message.reply_text("// Поиск по лору отменён.")
             return
-        res_txt = search_world_lore_text(t_cid, text)
+        res_txt = search_world_lore_text(t_cid, text, include_secrets=(is_admin(sender_user_id) and is_private))
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("📜 К общему лору", callback_data=f"lore:world:chronicle:0:{sender_user_id}")]])
         await update.message.reply_text(res_txt, reply_markup=kb, parse_mode="HTML")
         return
@@ -5682,7 +5761,13 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.delete()
             except Exception:
                 pass
-        add_world_lore_entry(st["chat_id"], st["section"], text)
+        vis_w = "public"
+        clean_w_text = text.strip()
+        m_wvis = re.match(r'^(тайно|секретно|локально|публично)[:\s]+([\s\S]+)$', clean_w_text, re.IGNORECASE)
+        if m_wvis:
+            vis_w = m_wvis.group(1)
+            clean_w_text = m_wvis.group(2).strip()
+        add_world_lore_entry(st["chat_id"], st["section"], clean_w_text, visibility=vis_w)
         sent = await context.bot.send_message(chat_id=chat_id, text="// 📜 Запись успешно добавлена в общий лор!")
         schedule_auto_delete(context.bot, chat_id, sent.message_id, 20)
         return
@@ -5742,8 +5827,14 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ==========================
-    # КОМАНДЫ ЛОРА (/лор, /lore, /лор_персонажа, `лор Имя`)
+    # КОМАНДЫ ЛОРА И СЛУХОВ (/лор, /слухи)
     # ==========================
+    if lower in ["/слухи", "/rumors", "катя слухи", "катя, слухи", "что известно свету", "катя что известно свету", "катя, что известно свету"]:
+        txt_d = build_public_rumors_digest(lore_chat_id, businesses_list=CITY_BUSINESSES)
+        kb_d = InlineKeyboardMarkup([[InlineKeyboardButton("📜 Открыть весь Лор", callback_data=f"lore:root:{sender_user_id}")]])
+        await update.message.reply_text(txt_d, reply_markup=kb_d, parse_mode="HTML")
+        return
+
     if lower in ["/лор", "/lore"]:
         await update.message.reply_text(
             "// <b>📜 Императорские Архивы и Лор Ролевой</b>\nВыберите, что желаете открыть:",
@@ -5847,7 +5938,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Добавление в лор
-    m_add_lore = re.match(r'^катя,?\s+добавь\s+в\s+лор(?:\s+(детства|болезн\w*|дуэл\w*|репутац\w*|отношени\w*|персонажа|истори\w*))?[:\s]+([\s\S]+)$', text, re.IGNORECASE)
+    m_add_lore = re.match(r'^катя,?\s+добавь\s+в\s+лор(?:\s+(детства|болезн\w*|дуэл\w*|репутац\w*|отношени\w*|персонажа|истори\w*|слух\w*))?[:\s]+([\s\S]+)$', text, re.IGNORECASE)
     if m_add_lore:
         sec_hint = m_add_lore.group(1) or "история"
         fact_body = m_add_lore.group(2).strip()
@@ -5855,17 +5946,20 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chars_u = get_characters(target_uid)
         target_char = ACTIVE_CHARACTER.get(target_uid) or ACTIVE_CHARACTER.get(user_id) or (chars_u[0] if chars_u else None)
 
-        if is_admin(sender_user_id) and ":" in fact_body:
+        if sec_hint.lower().startswith("слух"):
+            target_char = None
+        elif is_admin(sender_user_id) and ":" in fact_body:
             maybe_name, rest_fact = fact_body.split(":", 1)
-            all_db = load_characters()
-            for uid_k, chars_l in all_db.items():
-                if uid_k.endswith("_active") or not uid_k.startswith(f"{lore_chat_id}:") or not chars_l:
-                    continue
-                for ch_o in chars_l:
-                    if maybe_name.strip().lower() in str(ch_o.get("name", "")).lower() and len(maybe_name.strip()) >= 3:
-                        target_uid, target_char = uid_k, ch_o
-                        fact_body = rest_fact.strip()
-                        break
+            if maybe_name.strip().lower() not in ("тайно", "секретно", "локально", "публично"):
+                all_db = load_characters()
+                for uid_k, chars_l in all_db.items():
+                    if uid_k.endswith("_active") or not uid_k.startswith(f"{lore_chat_id}:") or not chars_l:
+                        continue
+                    for ch_o in chars_l:
+                        if maybe_name.strip().lower() in str(ch_o.get("name", "")).lower() and len(maybe_name.strip()) >= 3:
+                            target_uid, target_char = uid_k, ch_o
+                            fact_body = rest_fact.strip()
+                            break
 
         if chat_id < 0:
             try:
@@ -5883,8 +5977,54 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ==========================
-    # ОТКАТ РОЛЕВОГО ПОСТА
+    # МАССОВЫЙ ОТКАТ СЦЕНЫ И ОТКАТ 1 ПОСТА
     # ==========================
+    if is_scene_rollback_trigger(lower):
+        m_cnt = re.search(r'(\d+)', lower)
+        cnt_arg = int(m_cnt.group(1)) if m_cnt else None
+        if not replied_msg and not cnt_arg:
+            await update.message.reply_text(
+                "// Ответьте (Reply) на <b>первый пост</b> сцены, которую нужно откатить, "
+                "или укажите количество: <code>/откат_сцены 5</code>.",
+                parse_mode="HTML"
+            )
+            return
+
+        start_mid = replied_msg.message_id if (replied_msg and not cnt_arg) else None
+        res_collect = collect_scene_rollback_targets(chat_id, start_msg_id=start_mid, count=cnt_arg)
+        if not res_collect or not res_collect[0]:
+            await update.message.reply_text("// Не нашла этих постов в недавней ролевой памяти.")
+            return
+
+        indices, req_tg_ids, char_names, msg_ids = res_collect
+        if not is_admin(sender_user_id) and len(req_tg_ids) == 0:
+            req_tg_ids = {sender_user_id}
+
+        rb_id = f"rbs_{int(time.time()*1000)}_{random.randint(10, 99)}"
+        PENDING_ROLLBACKS[rb_id] = {
+            "mode": "scene",
+            "chat_id": chat_id,
+            "requester_tg_id": sender_user_id,
+            "indices": indices,
+            "msg_ids": msg_ids,
+            "required_tg_ids": req_tg_ids,
+            "confirmed_tg_ids": {sender_user_id},
+        }
+        who_str = ", ".join(html.escape(n) for n in char_names) or "участники"
+        need_other = (not is_admin(sender_user_id)) and len(req_tg_ids - {sender_user_id}) > 0
+        btn_lbl = f"✅ Подтвердить (1/{len(req_tg_ids)})" if need_other else f"✅ Да, откатить ({len(indices)} пост.)"
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton(btn_lbl, callback_data=f"rb:yes:{rb_id}"),
+            InlineKeyboardButton("❌ Отмена", callback_data=f"rb:no:{rb_id}"),
+        ]])
+        extra_note = "\n<i>Поскольку в сцене несколько игроков — нужно согласие всех участников или администратора.</i>" if need_other else ""
+        await update.message.reply_text(
+            f"// ⚠️ Откатить сцену (<b>{len(indices)} пост.</b>, участники: {who_str})?{extra_note}",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+        return
+
     if is_rollback_trigger(lower):
         if not replied_msg:
             await update.message.reply_text("// Ответьте (Reply) этой фразой на конкретный ролевой пост, который хотите откатить, милая.")
@@ -5900,6 +6040,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         rb_id = f"rb_{int(time.time()*1000)}_{random.randint(10, 99)}"
         PENDING_ROLLBACKS[rb_id] = {
+            "mode": "single",
             "chat_id": chat_id,
             "requester_tg_id": sender_user_id,
             "target_msg_id": replied_msg.message_id,
@@ -5969,7 +6110,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["new_extra_name"] = text.strip()[:60]
         context.user_data["waiting_extra_text"] = True
-        await update.message.reply_text(f"// Теперь отправьте текст промпта (на английском для NovelAI) или «отмена»:")
+        await update.message.reply_text("// Теперь отправьте текст промпта (на английском для NovelAI) или «отмена»:")
         return
 
     if context.user_data.get("waiting_extra_text"):
@@ -6327,7 +6468,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             uname_part = f" (@{html.escape(uname)})" if uname else ""
             role = "👑 Владелец" if aid == ROLE_OWNER_ID else ("👑 Совладелец" if aid == OWNER_ID else ("🛡️ Базовый админ" if aid in BASE_ADMIN_IDS else "✒️ Админ"))
             lines.append(f"{idx}. <a href=\"tg://user?id={aid}\">{fname}</a>{uname_part} — <i>{role}</i> (<code>{aid}</code>)")
-        await update.message.reply_text(f"<blockquote expandable><b>👑 СПИСОК АДМИНИСТРАЦИИ:</b>\n\n" + "\n".join(lines) + "</blockquote>", parse_mode="HTML")
+        await update.message.reply_text("<blockquote expandable><b>👑 СПИСОК АДМИНИСТРАЦИИ:</b>\n\n" + "\n".join(lines) + "</blockquote>", parse_mode="HTML")
         return
 
     if lower.startswith("/добавить_анкету") or lower.startswith("катя добавь анкету") or lower.startswith("катя, добавь анкету"):
@@ -6421,6 +6562,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.get("waiting_npc_edit"), context.user_data.get("waiting_fam_custom_role"),
         context.user_data.get("waiting_fam_npc_desc"), context.user_data.get("waiting_fam_player"),
     ])
+
     # ==========================
     # ИВЕНТЫ, ПЕРСОНАЖИ, РЕЕСТР, ОТНОШЕНИЯ, СТАТУСЫ, ДИРЕКТИВЫ
     # ==========================
@@ -7122,6 +7264,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
         save_characters(user_id, all_chars)
         ACTIVE_CHARACTER[user_id] = updated_char
+        sync_char_sheet_to_lore(lore_chat_id, user_id, updated_char)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
         except Exception:
@@ -7543,6 +7686,59 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================
+# Обработка отредактированных сообщений в группе
+# ==========================
+
+async def edited_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.edited_message
+    if not msg or not msg.text or not msg.from_user:
+        return
+    chat_id = msg.chat_id
+    if chat_id >= 0:
+        return
+
+    text = msg.text
+    user_id = f"{chat_id}:{msg.from_user.id}"
+    first_name = msg.from_user.first_name or "Гость"
+
+    valid_commands = [
+        "/дать_достижение", "/достижение", "/реестр", "/reestr", "/заведение",
+        "/закрыть_бизнес", "/close_business", "/создать_бизнес", "/create_business",
+        "/дуэль", "/duel", "/дуэль_победа", "/дуэль_поражение", "/дуэль_отмена",
+        "/статистика", "/stats", "/письмо", "/letter", "/групповое_письмо", "/гписьмо", "/gletter",
+        "/clear", "/правила", "/rules", "/пункт", "/пункт_отношений",
+        "/добавить_статус", "/удалить_статус", "/изменить_анкету", "/edit_anketa",
+        "/анкета", "/anketa", "/новая_анкета", "/new_anketa",
+        "/выбрать_персонажа", "/удалить_персонажа", "/отношения_кати", "/отношение_кати", "/relations",
+        "/сбросить_отношения", "/сброс_отношений", "/reset_relations",
+        "/событие", "/event", "/чат_газеты", "/редакция", "/gazette_ad",
+        "/одобрить", "/отклонить", "/изменить", "/выпуск_газеты",
+        "/архив_газет", "/gazette_archive", "/удалить_газету", "/удалить_выпуск",
+        "/отношение", "/указание", "/сбросить_отношение", "/сбросить_указание", "/список_отношений", "/директивы",
+        "/совет", "/advice", "/добавить_анкету", "/удалить_анкету",
+        "/добавить_админа", "/удалить_админа", "/админы",
+        "/репорт", "/report", "/дуэль_исход", "/дуэль_сброс",
+        "/поиск", "/search", "/арт", "/art", "/нарисуй", "/draw", "/студия", "/studio",
+        "/мои_персонажи", "/персонажи", "/my_chars", "/помощь", "/help", "/сброс_теста",
+        "/лор", "/lore", "/лор_персонажа", "/сцена", "/что_происходит", "/слухи", "/rumors",
+        "/откат_сцены", "/rollback_scene", "/праздник_вкл", "/праздник_выкл", "/мини_событие",
+        "/сказать", "/объявить", "/нпс", "/npc", "/нпс_реестр", "/реестр_нпс", "/семья", "/узы",
+    ]
+    msg_kind, rp_part, flood_part = classify_and_split_group_message(text, valid_commands)
+
+    if msg_kind in ("rp", "mixed") and rp_part:
+        rp_char, _ = detect_rp_character_for_user(user_id, rp_part)
+        char_label = rp_char.get("name", first_name) if rp_char else first_name
+        update_group_rp_message(chat_id, msg.message_id, char_label, rp_part)
+
+    if msg_kind in ("flood", "mixed") and flood_part:
+        act_chars = get_characters(user_id)
+        act_c = ACTIVE_CHARACTER.get(user_id) or (act_chars[0] if act_chars else None)
+        sp_label = act_c.get("name", first_name) if act_c else first_name
+        update_group_flood_message(chat_id, msg.message_id, sp_label, flood_part)
+
+
+# ==========================
 # Запуск бота
 # ==========================
 
@@ -7567,6 +7763,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, photos))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_member))
     app.add_handler(CallbackQueryHandler(callbacks_handler))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE & filters.TEXT, edited_messages))
     app.add_handler(MessageHandler(filters.TEXT, messages))
 
     print("Екатерина запущена!")

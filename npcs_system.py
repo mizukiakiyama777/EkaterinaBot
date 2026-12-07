@@ -4,6 +4,7 @@ import re
 import json
 import copy
 import time
+import datetime
 import html
 import random
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -13,6 +14,11 @@ from ai_helpers import generate_gemini_text_safe, parse_json_from_gemini
 from memory import supabase
 from characters import get_characters, save_characters, load_characters
 from businesses_ui import CITY_BUSINESSES, save_businesses
+from lore_system import (
+    get_or_create_char_lore_entry,
+    process_wounds_healing,
+    sync_char_sheet_to_lore,
+)
 
 PERSISTENT_DIR = '/data' if os.path.exists('/data') else ('data' if os.path.exists('data') else '.')
 NPC_REGISTRY_FILE = os.path.join(PERSISTENT_DIR, "npcs_data.json")
@@ -34,6 +40,18 @@ ROLE_PRESETS = {
 }
 
 
+def _msk_now():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+
+
+def _msk_date_tag():
+    return _msk_now().strftime("%d.%m.1838")
+
+
+def _msk_datetime_tag():
+    return _msk_now().strftime("%d.%m.1838 %H:%M МСК")
+
+
 def _m_attr(name, default=None):
     m = sys.modules.get("__main__") or sys.modules.get("main")
     return getattr(m, name, default) if m else default
@@ -43,7 +61,7 @@ def _get_season_info():
     fn = _m_attr("get_current_season_info")
     if callable(fn):
         return fn()
-    return "1838 год, Санкт-Петербург"
+    return f"{_msk_datetime_tag()}, Санкт-Петербург"
 
 
 def _npc_kv_load(key, default_factory, local_file=None):
@@ -104,7 +122,7 @@ def save_npcs_db(chat_id, data):
 
 
 def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
-    """Распознаёт родство (отец -> Вольфганг) или ищет прямое имя в реестре НПС."""
+    """Распознаёт родство (отец -> Вольфганг) или ищет прямое имя в реестре живых НПС и некрологе."""
     q = query_str.lower().strip(" :.,!?«»")
     if not q:
         return None, None
@@ -122,7 +140,6 @@ def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
                 for npc in db.get("active", []):
                     if npc.get("name", "").lower() == b_name:
                         return npc, b.get("role")
-                # Если в живых нет — проверяем, не умер ли
                 for d_npc in db.get("necrology", []):
                     if d_npc.get("name", "").lower() == b_name:
                         return d_npc, f"{b.get('role')} (погиб)"
@@ -141,6 +158,13 @@ def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
         aliases = [str(a).lower() for a in npc.get("aliases", [])]
         if q == n_low or q in n_low or n_low in q or q in aliases:
             return npc, npc.get("kinship")
+
+    # 3. Проверяем некролог и для обычных городских НПС (чтобы мёртвые не воскресали!)
+    for d_npc in db.get("necrology", []):
+        n_low = d_npc.get("name", "").lower()
+        aliases = [str(a).lower() for a in d_npc.get("aliases", [])]
+        if q == n_low or q in n_low or n_low in q or q in aliases:
+            return d_npc, d_npc.get("kinship")
 
     return None, None
 
@@ -168,6 +192,56 @@ def _find_mentioned_business_context(chat_id, query_text, post_text):
     return ""
 
 
+def _build_player_live_context_for_npc(chat_id, tg_user_id, char_obj, label="ИГРОК"):
+    """Подтягивает для НПС актуальные раны, статусы, положение при дворе и семью (БЕЗ светского прозвища Кати!)."""
+    if not char_obj:
+        return ""
+
+    uid_str = f"{chat_id}:{tg_user_id}" if tg_user_id else None
+    wounds_lines = []
+    standing_str = ""
+
+    if uid_str:
+        try:
+            entry, _ = process_wounds_healing(chat_id, uid_str, char_obj)
+            standing_str = entry.get("court_standing", "")
+            for w in entry.get("wounds", []):
+                w_note = f" ({w['notes']})" if w.get("notes") else ""
+                wounds_lines.append(f"{w.get('title', 'Травма')} [{w.get('severity', '—')}]{w_note}")
+        except Exception:
+            pass
+
+    changes = char_obj.get("changes", {})
+    status_parts = []
+    for k, k_ru in [("temporary", "Временные"), ("permanent", "Постоянные"), ("tragedies", "Трагедии")]:
+        vals = changes.get(k, [])
+        if vals:
+            status_parts.append(f"{k_ru}: {', '.join(vals[:5])}")
+
+    r_vis = char_obj.get("rumor_visibility", {})
+    pub_rumors = [r for r in changes.get("rumors", []) if r_vis.get(r, "public") != "secret"]
+    if pub_rumors:
+        status_parts.append(f"Известные слухи о нём/ней: {', '.join(pub_rumors[:4])}")
+
+    fam_bonds = char_obj.get("family_bonds", [])
+    fam_str = ", ".join(f"{b.get('role')}: {b.get('name')}" for b in fam_bonds[:6]) if fam_bonds else ""
+
+    lines = [
+        f"• Имя: {char_obj.get('name', '—')} | Титул/Сословие: {char_obj.get('title', '—')} / {char_obj.get('estate', '—')}",
+        f"• Внешность: {char_obj.get('appearance', '—')} | Характер: {char_obj.get('personality', '—')}",
+    ]
+    if standing_str and standing_str != "Светский нейтралитет":
+        lines.append(f"• Положение при дворе (видимое обществу): {standing_str}")
+    if wounds_lines:
+        lines.append(f"• 🩹 АКТИВНЫЕ РАНЫ И БОЛЕЗНИ (НПС может заметить бинты, хромоту, бледность): {'; '.join(wounds_lines)}")
+    if status_parts:
+        lines.append(f"• Актуальные статусы: {' | '.join(status_parts)}")
+    if fam_str:
+        lines.append(f"• Семья и близкие узы: {fam_str}")
+
+    return f"\n👤 {label}:\n" + "\n".join(lines)
+
+
 async def generate_npc_scene_response(
     chat_id,
     user_query_raw,
@@ -175,11 +249,12 @@ async def generate_npc_scene_response(
     player_char,
     player_name,
     target_other_char=None,
+    target_other_tg_id=None,
     photo_image=None,
     scene_history=None,
     initiator_tg_id=None
 ):
-    """Генерирует пост за 1 или нескольких НПС с поддержкой альбомов фото, сносок перевода и некролога."""
+    """Генерирует пост за 1 или нескольких НПС с поддержкой фото, сносок перевода, живых статусов/ран игрока и личной памяти НПС."""
     season_info = _get_season_info()
 
     ooc_note = ""
@@ -192,14 +267,17 @@ async def generate_npc_scene_response(
     known_npc, kinship_role = resolve_npc_name_or_kinship(chat_id, user_query_raw, player_char)
 
     if known_npc and known_npc.get("is_dead"):
+        d_date = known_npc.get("death_date", "ранее")
+        d_cause = known_npc.get("death_cause", "по сюжету")
         return (
             None, "", [], "",
-            f"⚰️ Персонаж <b>{html.escape(known_npc.get('name'))}</b> уже скончался ({known_npc.get('death_cause', 'по сюжету')}) и находится в Некрологе столицы!"
+            f"⚰️ Персонаж <b>{html.escape(known_npc.get('name'))}</b> уже скончался ({html.escape(str(d_date))}, {html.escape(str(d_cause))}) и находится в Некрологе столицы!"
         )
 
     known_npc_ctx = ""
     if known_npc:
         hist_lines = "\n".join(f"  • {h}" for h in known_npc.get("history", [])[-6:]) or "  • Крупных событий ещё не записано."
+        last_scenes_lines = "\n".join(f"  • {s}" for s in known_npc.get("last_scenes", [])[-6:]) or "  • Недавних встреч ещё не зафиксировано."
         wp = known_npc.get("workplace", "")
         wp_line = f"\n- Место работы: {wp}" if wp and wp != "—" else ""
         known_npc_ctx = f"""
@@ -208,30 +286,29 @@ async def generate_npc_scene_response(
 - Сословие / Чин: {known_npc.get('estate', 'Житель Петербурга')}
 - Внешность: {known_npc.get('appearance', '—')}
 - Характер и говор: {known_npc.get('personality', '—')}{wp_line}
-- Летопись судьбы (ОБЯЗАТЕЛЬНО ПОМНИ ЭТО):
+- Летопись судьбы:
 {hist_lines}
+- Память о недавних разговорах и встречах ИМЕННО С ЭТИМ НПС (учитывай это!):
+{last_scenes_lines}
 """
 
     biz_ctx = _find_mentioned_business_context(chat_id, user_query_raw, clean_post)
 
-    player_info = f"Имя: {player_name}"
     if player_char:
-        player_info += (
-            f" | Титул/Сословие: {player_char.get('title', '—')} / {player_char.get('estate', '—')} "
-            f"| Внешность: {player_char.get('appearance', '—')} | Характер: {player_char.get('personality', '—')}"
-        )
+        player_info_block = _build_player_live_context_for_npc(chat_id, initiator_tg_id, player_char, label="ИГРОК В СЦЕНЕ")
+    else:
+        player_info_block = f"\n👤 ИГРОК В СЦЕНЕ:\n• Имя: {player_name}"
 
     guest_info = ""
     if target_other_char:
-        guest_info = f"""
-👥 В СЦЕНЕ ПРИСУТСТВУЕТ ЕЩЁ ОДИН ПЕРСОНАЖ:
-Имя: {target_other_char.get('name')} | Титул/Сословие: {target_other_char.get('title', '—')} / {target_other_char.get('estate', '—')}
-Если игрок в заметке // НЕ уточнил, что НПС уже знаком с этим человеком — НПС видит перед собой ПОСТОРОННЕГО гостя и реагирует как на незнакомца!
-"""
+        guest_block = _build_player_live_context_for_npc(chat_id, target_other_tg_id, target_other_char, label="ВТОРОЙ ПРИСУТСТВУЮЩИЙ ПЕРСОНАЖ")
+        guest_info = (
+            f"{guest_block}\n"
+            f"⚠️ Если игрок в заметке // НЕ уточнил, что НПС уже знаком с этим человеком — НПС видит перед собой ПОСТОРОННЕГО гостя и реагирует как на незнакомца!\n"
+        )
 
     ooc_ctx = f"\n⚠️ ЗАМЕТКА ИГРОКА ВНЕ РОЛКИ (//): «{ooc_note}». Учти её, если это не противоречит логике сословий 1838 года!" if ooc_note else ""
 
-    # Поддержка и одного фото, и целого альбома (списка фото)
     img_list = []
     if photo_image:
         img_list = photo_image if isinstance(photo_image, list) else [photo_image]
@@ -240,16 +317,17 @@ async def generate_npc_scene_response(
     if len(img_list) == 1:
         photo_ctx = "\n📸 К СООБЩЕНИЮ ПРИКРЕПЛЕНО ФОТО (наряд/внешность/сцена). НПС обязан внимательно рассмотреть его и отреагировать в посте!"
     elif len(img_list) > 1:
-        photo_ctx = f"\n📸 К СООБЩЕНИЮ ПРИКРЕПЛЁН АЛЬБОМ ИЗ {len(img_list)} ФОТО (ракурсы наряда/детали внешности/обстановки). НПС обязан рассмотреть ВСЕ {len(img_list)} изображений и прокомментировать увиденное!"
+        photo_ctx = f"\n📸 К СООБЩЕНИЮ ПРИКРЕПЛЁН АЛЬБОМ ИЗ {len(img_list)} ФОТО. НПС обязан рассмотреть ВСЕ {len(img_list)} изображений и прокомментировать увиденное!"
 
-    recent_rp = "\n".join(scene_history[-6:]) if scene_history else "Начало сцены."
+    recent_rp = "\n".join(scene_history[-8:]) if scene_history else "Начало сцены."
 
     prompt = f"""
 Ты — профессиональный Game Master в текстовой ролевой игре (Санкт-Петербург 1838 года).
 Твоя задача — ярко и исторично отыграть неигрового персонажа (или 2–3 НПС разом, если сцена требует, например отца и мачеху, либо лавочника и приказчика).
 
-🗓️ ОБСТАНОВКА: {season_info}.
-👤 ИГРОК: {player_info}
+🗓️ РЕАЛЬНОЕ ТЕКУЩЕЕ ВРЕМЯ И ОБСТАНОВКА (ИГРАЕМ ПО МСК!): {season_info}.
+Обязательно учитывай время суток и погоду по МСК в поведении НПС (ночью спят/уходят со службы, днём дела, вечером приёмы и т.д.).
+{player_info_block}
 {guest_info}
 🎭 ЗАПРОС НА НПС / СИТУАЦИЯ: {user_query_raw}
 {known_npc_ctx}{biz_ctx}{ooc_ctx}{photo_ctx}
@@ -263,8 +341,10 @@ async def generate_npc_scene_response(
 ПРАВИЛА И СТИЛЬ:
 1. Пиши на КРАСИВОМ СОВРЕМЕННОМ РУССКОМ ЯЗЫКЕ XIX века (БЕЗ ятей ѣ, i и еров ъ на концах слов!).
 2. Дворяне и иностранцы могут ввернуть 1–3 фразы на французском/немецком/английском.
-3. Если НПС убили или он погиб в этой сцене — ОБЯЗАТЕЛЬНО поставь "is_dead": true и укажи причину в "death_cause".
-4. Если произошло среднее или крупное событие (ссора, травма, долг, перемена отношения, важное знакомство, помолвка) — запиши его в "event_memory". На бытовые мелочи ("налил чаю") оставляй "event_memory" пустым!
+3. Учитывай видимые раны/статусы игрока (если есть бинты, хромота, свежее ранение или позор/фавор — НПС может это заметить и отреагировать естественно).
+4. Если НПС убили или он погиб в этой сцене — ОБЯЗАТЕЛЬНО поставь "is_dead": true и укажи причину в "death_cause".
+5. В "scene_note" напиши 1 краткую фразу о том, чем закончилась эта конкретная встреча/разговор (чтобы этот НПС помнил её завтра).
+6. Если произошло среднее или крупное событие (ссора, травма, долг, перемена отношения, важное знакомство, помолвка) — запиши его в "event_memory".
 
 СТРОГИЙ ФОРМАТ ВЫВОДА:
 [Ролевой пост от лица НПС]
@@ -285,7 +365,8 @@ async def generate_npc_scene_response(
     "should_register": true,
     "is_dead": false,
     "death_cause": "",
-    "event_memory": ""
+    "event_memory": "",
+    "scene_note": "краткий итог разговора с {player_name}"
   }}
 ]
 
@@ -325,11 +406,14 @@ async def generate_npc_scene_response(
 
     db = load_npcs_db(chat_id)
     changed = False
+    date_tag = _msk_date_tag()
+    dt_tag = _msk_datetime_tag()
 
     for n_item in npcs_data_list:
         n_name = str(n_item.get("name") or "Житель столицы").strip()
         is_dead = bool(n_item.get("is_dead", False))
         event_mem = str(n_item.get("event_memory") or "").strip()
+        scene_note = str(n_item.get("scene_note") or "").strip()
         should_reg = bool(n_item.get("should_register", True))
 
         existing = None
@@ -343,18 +427,22 @@ async def generate_npc_scene_response(
                 db["active"].remove(existing)
             dead_rec = existing or copy.deepcopy(n_item)
             dead_rec["is_dead"] = True
-            dead_rec["death_date"] = time.strftime("%d.%m.1838")
+            dead_rec["death_date"] = date_tag
             dead_rec["death_cause"] = n_item.get("death_cause") or "Скончался в ходе событий в столице"
             db["necrology"].append(dead_rec)
             changed = True
         else:
             if existing:
                 if event_mem:
-                    existing.setdefault("history", []).append(f"[{time.strftime('%d.%m.1838')}] {event_mem}")
+                    existing.setdefault("history", []).append(f"[{date_tag}] {event_mem}")
                     existing["history"] = existing["history"][-12:]
                     changed = True
+                if scene_note:
+                    existing.setdefault("last_scenes", []).append(f"[{dt_tag} | с {player_name}] {scene_note[:160]}")
+                    existing["last_scenes"] = existing["last_scenes"][-6:]
+                    changed = True
             elif should_reg and n_name not in ["Прохожий", "Слуга", "Горожанин", "Незнакомец"]:
-                db["active"].append({
+                new_rec = {
                     "id": f"npc_{int(time.time())}_{random.randint(10, 99)}",
                     "name": n_name,
                     "kinship": n_item.get("kinship", "Житель столицы"),
@@ -365,8 +453,10 @@ async def generate_npc_scene_response(
                     "estate": n_item.get("estate", "Житель Петербурга"),
                     "appearance": n_item.get("appearance", "—"),
                     "personality": n_item.get("personality", "—"),
-                    "history": [f"[{time.strftime('%d.%m.1838')}] {event_mem}"] if event_mem else [f"[{time.strftime('%d.%m.1838')}] Впервые замечен в столице."],
-                })
+                    "history": [f"[{date_tag}] {event_mem}"] if event_mem else [f"[{date_tag}] Впервые замечен в столице."],
+                    "last_scenes": [f"[{dt_tag} | с {player_name}] {scene_note[:160]}"] if scene_note else [],
+                }
+                db["active"].append(new_rec)
                 changed = True
 
     if changed:
@@ -490,17 +580,19 @@ async def handle_npc_registry_callback(query, context, clicker_user_id, is_adm, 
             return
         npc_item = active_list[n_idx]
         h_lines = "\n".join(f"• {html.escape(str(h))}" for h in npc_item.get("history", [])) or "—"
+        s_lines = "\n".join(f"• {html.escape(str(s))}" for s in npc_item.get("last_scenes", []))
         wp = npc_item.get("workplace", "—")
         wp_block = f"\n🏢 <b>Место службы:</b> {html.escape(wp)}" if wp and wp != "—" else ""
         owner_c = npc_item.get("owner_char_name", "")
         fam_block = f"\n👨‍👩‍👧 <b>Семья/Связь:</b> {html.escape(owner_c)} ({html.escape(npc_item.get('kinship', ''))})" if owner_c else ""
+        scenes_part = f"\n\n🗣️ <b>Недавние встречи:</b>\n{s_lines}" if s_lines else ""
 
         text_card = (
             f"🎭 <b>КАРТОЧКА НПС: {html.escape(npc_item.get('name', 'НПС'))}</b>\n"
             f"🏛️ <b>Сословие/Чин:</b> {html.escape(npc_item.get('estate', '—'))}{fam_block}{wp_block}\n"
             f"👤 <b>Внешность:</b> {html.escape(npc_item.get('appearance', '—'))}\n"
             f"🧠 <b>Характер:</b> {html.escape(npc_item.get('personality', '—'))}\n"
-            f"📜 <b>Летопись судьбы:</b>\n<blockquote expandable>{h_lines}</blockquote>\n\n"
+            f"📜 <b>Летопись судьбы:</b>\n<blockquote expandable>{h_lines}{scenes_part}</blockquote>\n\n"
             f"💡 <i>Вызвать в сцену:</i> <code>/нпс {html.escape(npc_item.get('name', ''))}: [ваш пост]</code>"
         )
         can_manage = is_adm or (npc_item.get("owner_tg_id") == clicker_user_id)
@@ -550,7 +642,7 @@ async def handle_npc_registry_callback(query, context, clicker_user_id, is_adm, 
             npc_item = active_list[n_idx]
             biz = CITY_BUSINESSES[b_idx]
             npc_item["workplace"] = biz.get("name", "Заведение")
-            npc_item.setdefault("history", []).append(f"[{time.strftime('%d.%m.1838')}] Поступил(а) на службу в заведение «{biz.get('name')}».")
+            npc_item.setdefault("history", []).append(f"[{_msk_date_tag()}] Поступил(а) на службу в заведение «{biz.get('name')}».")
             save_npcs_db(lore_chat_id, db_npcs)
             old_staff = biz.get("staff", "").strip()
             tag = f"{npc_item.get('name')} ({npc_item.get('estate', 'Служащий')})"
@@ -573,7 +665,7 @@ async def handle_npc_registry_callback(query, context, clicker_user_id, is_adm, 
             removed = active_list.pop(n_idx)
             if tab == "necro":
                 removed["is_dead"] = True
-                removed["death_date"] = time.strftime("%d.%m.1838")
+                removed["death_date"] = _msk_date_tag()
                 removed["death_cause"] = "Зафиксировано в архивах"
                 db_npcs["necrology"].append(removed)
                 save_npcs_db(lore_chat_id, db_npcs)
@@ -600,7 +692,7 @@ async def handle_npc_text_state(update, context, sender_user_id, lower, text):
     idx = st["idx"]
     if 0 <= idx < len(db["active"]):
         npc = db["active"][idx]
-        npc.setdefault("history", []).append(f"[{time.strftime('%d.%m.1838')}] {text.strip()}")
+        npc.setdefault("history", []).append(f"[{_msk_date_tag()}] {text.strip()}")
         save_npcs_db(st["chat_id"], db)
         await update.message.reply_text(f"// ✅ История НПС <b>{html.escape(npc.get('name'))}</b> дополнена!", parse_mode="HTML")
     return True
@@ -681,7 +773,8 @@ async def create_family_npc_from_text(chat_id, owner_tg_id, owner_char, role_nam
         "estate": str(data.get("estate") or "—"),
         "appearance": str(data.get("appearance") or "—"),
         "personality": str(data.get("personality") or "—"),
-        "history": [f"[{time.strftime('%d.%m.1838')}] {data.get('history_summary') or raw_desc[:180]}"],
+        "history": [f"[{_msk_date_tag()}] {data.get('history_summary') or raw_desc[:180]}"],
+        "last_scenes": [],
     }
 
     db = load_npcs_db(chat_id)
@@ -703,7 +796,6 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
     parts = query.data.split(":")
     prefix = parts[0]
 
-    # Подтверждение уз со вторым реальным игроком (не проверяет owner_id кликера в конце — проверяет target_tg_id!)
     if prefix == "fambond_req":
         act, req_id = parts[1], parts[2]
         req = PENDING_BOND_REQUESTS.get(req_id)
@@ -719,7 +811,6 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
             await query.edit_message_text(f"// 🕊️ Игрок <b>{html.escape(req['to_char_name'])}</b> отклонил(а) предложение родства/связи.", parse_mode="HTML")
             return
 
-        # Добавляем связь обоим персонажам
         c1_list = get_characters(req["from_uid"])
         c2_list = get_characters(req["to_uid"])
         if 0 <= req["from_char_idx"] < len(c1_list) and 0 <= req["to_char_idx"] < len(c2_list):
@@ -735,6 +826,8 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
             })
             save_characters(req["from_uid"], c1_list)
             save_characters(req["to_uid"], c2_list)
+            sync_char_sheet_to_lore(lore_chat_id, req["from_uid"], c1)
+            sync_char_sheet_to_lore(lore_chat_id, req["to_uid"], c2)
             await query.edit_message_text(
                 f"// ✨ <b>Узы скреплены!</b>\n"
                 f"<b>{html.escape(c1.get('name'))}</b> и <b>{html.escape(c2.get('name'))}</b> отныне связаны как <i>{html.escape(req['role_for_from'])}</i> и <i>{html.escape(req['role_for_to'])}</i>!",
@@ -742,7 +835,6 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
             )
         return
 
-    # Кнопки внутри fam:*
     sub = parts[1]
     user_id_str = f"{chat_id}:{clicker_user_id}"
 
@@ -844,6 +936,7 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
                 "name": npc_obj.get("name"), "npc_id": npc_obj.get("id", ""), "estate": npc_obj.get("estate", "—")
             })
             save_characters(user_id_str, chars)
+            sync_char_sheet_to_lore(lore_chat_id, user_id_str, chars[c_idx])
             txt, kb = build_family_bonds_view(user_id_str, c_idx, clicker_user_id)
             await query.edit_message_text(f"// ✅ Связь добавлена!\n\n{txt}", reply_markup=kb, parse_mode="HTML")
         return
@@ -871,15 +964,27 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
         if 0 <= c_idx < len(chars):
             bonds = chars[c_idx].get("family_bonds", [])
             if 0 <= b_idx < len(bonds):
-                bonds.pop(b_idx)
+                removed = bonds.pop(b_idx)
                 save_characters(user_id_str, chars)
+                if removed.get("type") == "player" and removed.get("target_uid"):
+                    t_uid = removed["target_uid"]
+                    t_chars = get_characters(t_uid)
+                    for tc in t_chars:
+                        if tc.get("name") == removed.get("name"):
+                            tc["family_bonds"] = [
+                                rb for rb in tc.get("family_bonds", [])
+                                if not (rb.get("type") == "player" and rb.get("name") == chars[c_idx].get("name"))
+                            ]
+                            save_characters(t_uid, t_chars)
+                            sync_char_sheet_to_lore(lore_chat_id, t_uid, tc)
+                            break
+                sync_char_sheet_to_lore(lore_chat_id, user_id_str, chars[c_idx])
             txt, kb = build_family_bonds_view(user_id_str, c_idx, clicker_user_id)
             await query.edit_message_text(f"// 🗑️ Связь удалена.\n\n{txt}", reply_markup=kb, parse_mode="HTML")
         return
 
 
 async def handle_family_text_state(update, context, sender_user_id, username, chat_id, lore_chat_id, lower, text):
-    # 1. Своя роль для связи
     st_role = context.user_data.get("waiting_fam_custom_role")
     if st_role:
         context.user_data.pop("waiting_fam_custom_role", None)
@@ -895,7 +1000,6 @@ async def handle_family_text_state(update, context, sender_user_id, username, ch
             await update.message.reply_text(f"// 👤 Роль: <b>{html.escape(role_name)}</b>. Пришлите <code>@username</code> игрока или имя его персонажа:", parse_mode="HTML")
         return True
 
-    # 2. Создание нового семейного НПС по описанию
     st_npc = context.user_data.get("waiting_fam_npc_desc")
     if st_npc:
         context.user_data.pop("waiting_fam_npc_desc", None)
@@ -911,6 +1015,7 @@ async def handle_family_text_state(update, context, sender_user_id, username, ch
         npc_obj, bond = await create_family_npc_from_text(lore_chat_id, sender_user_id, chars[c_idx], st_npc["role"], text)
         chars[c_idx].setdefault("family_bonds", []).append(bond)
         save_characters(st_npc["uid"], chars)
+        sync_char_sheet_to_lore(lore_chat_id, st_npc["uid"], chars[c_idx])
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=wait_m.message_id)
         except Exception:
@@ -923,7 +1028,6 @@ async def handle_family_text_state(update, context, sender_user_id, username, ch
         )
         return True
 
-    # 3. Связь с реальным игроком
     st_plr = context.user_data.get("waiting_fam_player")
     if st_plr:
         context.user_data.pop("waiting_fam_player", None)
@@ -934,7 +1038,6 @@ async def handle_family_text_state(update, context, sender_user_id, username, ch
         resolve_fn = _m_attr("resolve_target_user_from_message")
         t_tg_id, t_uid, t_uname, _ = resolve_fn(update, text, chat_id) if callable(resolve_fn) else (None, None, "", "")
         if not t_tg_id:
-            # Пробуем найти по имени персонажа в базе чата
             all_db = load_characters()
             q = lower.strip("«»\"'.,!? ")
             for uid_k, c_list in all_db.items():

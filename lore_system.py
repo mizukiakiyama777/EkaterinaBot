@@ -32,16 +32,19 @@ from ai_helpers import generate_gemini_text_safe, parse_json_from_gemini
 # Время МСК и общие константы
 # ==========================
 
-RP_MEMORY_LIMIT = 35       # Порог сжатия ролки
-RP_KEEP_RECENT = 10        # Сколько свежих РП-постов оставлять
+RP_MEMORY_LIMIT = 45       # Порог сжатия ролки
+RP_KEEP_RECENT = 18        # Сколько свежих РП-постов оставлять
+RP_POST_MAX_LEN = 2200     # Макс длина сохраняемого поста в ленте РП
 FLOOD_MEMORY_LIMIT = 60    # Порог сжатия флуда
 FLOOD_KEEP_RECENT = 25     # Сколько свежих сообщений флуда оставлять
 
 DUEL_CONFIRM_TIMEOUT_SEC = 3600  # 1 час тишины до авто-отмены неактивного вызова
+MISMATCH_COOLDOWN_SEC = 7200     # Повторная проверка несовпадения роли не чаще раза в 2 часа
 
 # Временные буферы в оперативке
 RECENT_UNMATCHED_RP = {}   # user_key -> list of {"text": str, "ts": float}
-MISMATCH_NOTIFIED = set()  # user_key, которым уже уточнили несовпадение роли
+MISMATCH_COOLDOWN = {}     # user_key -> float (ts последнего уведомления)
+LAST_RP_POST_META = {}     # (chat_id, tg_user_id) -> {"ts": float, "msg_id": int, "char_name": str, "len": int}
 SCENE_SUMMARY_CACHE = {}   # chat_id -> {"marker": str, "text": str}
 PENDING_AUTO_DUELS = {}    # duel_req_id -> dict
 PENDING_ROLLBACKS = {}     # rb_id -> dict
@@ -55,6 +58,10 @@ def _get_msk_now():
 
 def _today_tag():
     return _get_msk_now().strftime("%d.%m.1838")
+
+
+def _now_msk_time_tag():
+    return _get_msk_now().strftime("%d.%m.1838 %H:%M МСК")
 
 
 def _new_id(prefix):
@@ -192,14 +199,25 @@ async def ensure_canon_initialized(chat_id, raw_lore_txt):
     return wl
 
 
-def add_world_lore_entry(chat_id, section, text_val, date_str=None, title=None):
+def _normalize_visibility(vis):
+    v = str(vis or "public").lower().strip()
+    if v in ("secret", "тайно", "тайный", "секрет", "секретно"):
+        return "secret"
+    if v in ("local", "локально", "узкий", "местный"):
+        return "local"
+    return "public"
+
+
+def add_world_lore_entry(chat_id, section, text_val, date_str=None, title=None, visibility="public"):
     wl = load_world_lore(chat_id)
     if section not in ("chronicle", "grand_major", "grand_balls", "grand_scandals", "rumors", "canon"):
         section = "chronicle"
+    vis = _normalize_visibility(visibility)
     entry = {
         "id": _new_id("wl"),
         "date": date_str or _today_tag(),
         "text": text_val.strip(),
+        "visibility": vis,
     }
     if section == "canon":
         entry["title"] = (title or f"Дополнение от {entry['date']}").strip()
@@ -209,32 +227,104 @@ def add_world_lore_entry(chat_id, section, text_val, date_str=None, title=None):
         return wl
     existing.append(entry)
 
-    if section == "rumors" and len(existing) > 40:
-        wl[section] = existing[-40:]
-    elif section == "chronicle" and len(existing) > 60:
-        wl[section] = existing[-60:]
+    if section == "rumors" and len(existing) > 45:
+        wl[section] = existing[-45:]
+    elif section == "chronicle" and len(existing) > 70:
+        wl[section] = existing[-70:]
 
     save_world_lore(chat_id, wl)
     return wl
 
 
-def get_world_lore_for_prompt(chat_id, include_canon=False):
-    """Краткая выжимка живого лора мира для промптов Кати и Газеты."""
+def get_world_lore_for_prompt(chat_id, include_canon=False, include_secrets=False):
+    """Краткая выжимка живого лора мира для промптов Кати и Газеты (без утечки тайных фактов!)."""
     wl = load_world_lore(chat_id)
     lines = []
-    if wl["grand_major"]:
-        lines.append("Масштабные события ролевой:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in wl["grand_major"][-6:]))
-    if wl["grand_balls"]:
-        lines.append("Недавние балы:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in wl["grand_balls"][-4:]))
-    if wl["grand_scandals"]:
-        lines.append("Громкие скандалы:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in wl["grand_scandals"][-5:]))
-    if wl["chronicle"]:
-        lines.append("Хроника ролевой:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in wl["chronicle"][-8:]))
-    if wl["rumors"]:
-        lines.append("Столичные новости и слухи:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in wl["rumors"][-5:]))
+
+    def _vis_ok(e):
+        if include_secrets:
+            return True
+        return e.get("visibility", "public") != "secret"
+
+    maj = [e for e in wl["grand_major"] if _vis_ok(e)][-6:]
+    bal = [e for e in wl["grand_balls"] if _vis_ok(e)][-4:]
+    scn = [e for e in wl["grand_scandals"] if _vis_ok(e)][-5:]
+    chr_l = [e for e in wl["chronicle"] if _vis_ok(e)][-8:]
+    rum = [e for e in wl["rumors"] if e.get("visibility", "public") == "public"][-6:]
+
+    if maj:
+        lines.append("Масштабные события ролевой:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in maj))
+    if bal:
+        lines.append("Недавние балы:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in bal))
+    if scn:
+        lines.append("Громкие скандалы:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in scn))
+    if chr_l:
+        lines.append("Хроника ролевой:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in chr_l))
+    if rum:
+        lines.append("Столичные новости и слухи:\n" + "\n".join(f"• [{e.get('date')}] {e['text']}" for e in rum))
     if include_canon and wl["canon"]:
         lines.append("Канон мира 1838:\n" + "\n".join(f"• {e.get('title', '')}: {e['text'][:400]}" for e in wl["canon"][:6]))
     return "\n\n".join(lines) if lines else "В живой хронике ролевой пока ещё пусто."
+
+
+def build_public_rumors_digest(chat_id, businesses_list=None):
+    """Анти-МГ дайджест: ТОЛЬКО публичная молва и общеизвестные события Петербурга (никаких тайн!)."""
+    wl = load_world_lore(chat_id)
+    blocks = []
+
+    pub_rumors = [e for e in wl.get("rumors", []) if e.get("visibility", "public") == "public"][-10:]
+    if pub_rumors:
+        lines = "\n".join(f"• <b>[{html.escape(str(e.get('date', '1838')))}]</b> {html.escape(e['text'])}" for e in reversed(pub_rumors))
+        blocks.append(f"🗣️ <b>Столичные сплетни (гудит весь свет):</b>\n{lines}")
+
+    pub_scandals = [e for e in wl.get("grand_scandals", []) if e.get("visibility", "public") == "public"][-5:]
+    if pub_scandals:
+        lines = "\n".join(f"• <b>[{html.escape(str(e.get('date', '1838')))}]</b> {html.escape(e['text'])}" for e in reversed(pub_scandals))
+        blocks.append(f"🔥 <b>Громкие скандалы:</b>\n{lines}")
+
+    pub_events = [e for e in (wl.get("grand_balls", [])[-3:] + wl.get("grand_major", [])[-4:]) if e.get("visibility", "public") == "public"]
+    if pub_events:
+        lines = "\n".join(f"• <b>[{html.escape(str(e.get('date', '1838')))}]</b> {html.escape(e['text'])}" for e in reversed(pub_events))
+        blocks.append(f"🏛️ <b>События у всех на слуху:</b>\n{lines}")
+
+    # Публичные слухи о персонажах
+    all_db = load_characters()
+    prefix = f"{chat_id}:"
+    char_rumor_lines = []
+    for uid, chars in all_db.items():
+        if uid.endswith("_active") or not uid.startswith(prefix) or not chars:
+            continue
+        for c in chars:
+            r_vis = c.get("rumor_visibility", {})
+            for r_txt in c.get("changes", {}).get("rumors", []):
+                if r_vis.get(r_txt, "public") == "public":
+                    char_rumor_lines.append(f"• О <b>{html.escape(str(c.get('name', 'Герое')))}</b>: <i>{html.escape(r_txt)}</i>")
+    if char_rumor_lines:
+        blocks.append("👤 <b>Что шепчут о персонах света:</b>\n" + "\n".join(char_rumor_lines[-8:]))
+
+    # Слухи из заведений
+    if businesses_list:
+        biz_lines = []
+        for b in businesses_list:
+            for br in (b.get("rumors") or [])[-2:]:
+                biz_lines.append(f"• В <b>«{html.escape(str(b.get('name', 'Заведении')))}»</b>: <i>{html.escape(str(br))}</i>")
+        if biz_lines:
+            blocks.append("🍷 <b>Разговоры в заведениях:</b>\n" + "\n".join(biz_lines[-6:]))
+
+    if not blocks:
+        return (
+            "<b>🗣️ ЧТО ИЗВЕСТНО СВЕТУ (АНТИ-МГ СВОДКА)</b>\n"
+            "<blockquote expandable>Пока в столичном воздухе тишина — свежих открытых слухов и громких сплетен ещё не разошлось.</blockquote>"
+        )
+
+    body = "\n\n".join(blocks)
+    if len(body) > 3400:
+        body = body[:3390] + "..."
+    return (
+        "<b>🗣️ ЧТО ИЗВЕСТНО СВЕТУ (АНТИ-МГ СВОДКА)</b>\n"
+        "<i>Всё, что ваш персонаж имеет полное право знать и обсуждать в РП:</i>\n"
+        f"<blockquote expandable>{body}</blockquote>"
+    )
 
 
 # ==========================
@@ -290,8 +380,9 @@ def _default_character_lore_entry(char_obj, owner_uid):
         "name": char_obj.get("name", "Безымянный"),
         "court_nickname": "",       # Светское прозвище (только для Кати и игроков! НПС НЕ знают)
         "court_standing": "Светский нейтралитет",  # Положение: Фавор / Нейтралитет / Немилость / Опала
-        "court_opinion_cache": None, # Кэш ролевого мнения при дворе
+        "court_opinion_cache": None, # Кэш ролевого мнения при дворе (с sig!)
         "history": "",
+        "sheet_history_src": "",
         "childhood": "",
         "wounds": [],
         "health_archive": [],
@@ -339,6 +430,114 @@ def get_or_create_char_lore_entry(chat_id, user_id, char_obj):
     return entry
 
 
+def sync_char_sheet_to_lore(chat_id, user_id, char_obj):
+    """
+    Синхронизирует изменения из анкеты и /семья в char_lore (и убирает рассинхрон!).
+    Вызывается после /изменить_анкету и при любом изменении family_bonds.
+    """
+    if not char_obj:
+        return
+    entry = get_or_create_char_lore_entry(chat_id, user_id, char_obj)
+    lid = entry["lore_id"]
+    db_lore = load_char_lore_db(chat_id)
+    entry = db_lore["characters"].get(lid, entry)
+    changed = False
+
+    if entry.get("name") != char_obj.get("name"):
+        entry["name"] = char_obj.get("name", "Безымянный")
+        changed = True
+
+    sheet_hist = str(char_obj.get("history") or "").strip()
+    if sheet_hist and sheet_hist not in ("—", "-") and sheet_hist != entry.get("sheet_history_src", ""):
+        if not entry.get("history") or entry.get("history") == entry.get("sheet_history_src") or "пока известно немного" in entry.get("history", ""):
+            entry["history"] = sheet_hist
+        else:
+            if sheet_hist[:60] not in entry.get("history", ""):
+                entry["history"] = (entry["history"] + f"\n\n• [Из анкеты] {sheet_hist}").strip()
+        entry["sheet_history_src"] = sheet_hist
+        changed = True
+
+    est = str(char_obj.get("estate") or "").strip()
+    if est and est not in ("—", "-") and (not entry.get("wealth_label") or entry.get("wealth_label") == "Не определено"):
+        entry["wealth_label"] = est
+        changed = True
+
+    fam_txt = str(char_obj.get("family") or "").strip()
+    if fam_txt and fam_txt not in ("—", "-"):
+        rep_fam = entry.setdefault("reputation", {}).get("family", "")
+        if not rep_fam or "уточняются" in rep_fam.lower():
+            entry["reputation"]["family"] = fam_txt
+            changed = True
+
+    # Синхронизируем player-to-player узы из /семья -> char_lore["relations"]
+    active_family_pair_keys = set()
+    all_db_chars = load_characters()
+    for b in char_obj.get("family_bonds", []):
+        if b.get("type") != "player":
+            continue
+        t_uid = b.get("target_uid")
+        t_name = b.get("name")
+        if not t_uid:
+            continue
+        t_chars = all_db_chars.get(t_uid, [])
+        t_char = None
+        for tc in t_chars:
+            if tc.get("name") == t_name:
+                t_char = tc
+                break
+        if not t_char:
+            continue
+        lid2 = ensure_char_lore_id(t_uid, t_char)
+        if not lid2 or lid2 == lid:
+            continue
+        pk = _pair_key(lid, lid2)
+        active_family_pair_keys.add(pk)
+
+        my_role = b.get("role", "Семья")
+        rev_role = my_role
+        for rb in t_char.get("family_bonds", []):
+            if rb.get("type") == "player" and rb.get("name") == char_obj.get("name"):
+                rev_role = rb.get("role", my_role)
+                break
+        rel_type_label = my_role if my_role == rev_role else f"{my_role} / {rev_role}"
+
+        rel_rec = db_lore["relations"].get(pk, {
+            "char1_id": lid,
+            "char2_id": lid2,
+            "type": rel_type_label,
+            "summary": f"Официально зафиксированные узы: {char_obj.get('name')} ({rev_role}) и {t_char.get('name')} ({my_role}).",
+            "events": [],
+            "from_family_bond": True,
+            "updated_at": time.time(),
+        })
+        rel_rec["type"] = rel_type_label
+        rel_rec["from_family_bond"] = True
+        bond_ev = f"Связаны узами ({rel_type_label})"
+        if not any(bond_ev in e for e in rel_rec.get("events", [])):
+            rel_rec.setdefault("events", []).append(f"[{_today_tag()}] {bond_ev}")
+        rel_rec["updated_at"] = time.time()
+        db_lore["relations"][pk] = rel_rec
+        changed = True
+
+    # Если узы с игроком были удалены в /семья и в relations не было других событий — убираем авто-запись
+    for pk, rdata in list(db_lore["relations"].items()):
+        if lid in (rdata.get("char1_id"), rdata.get("char2_id")) and rdata.get("from_family_bond") and pk not in active_family_pair_keys:
+            other_evs = [e for e in rdata.get("events", []) if "Связаны узами" not in e]
+            if not other_evs:
+                db_lore["relations"].pop(pk, None)
+            else:
+                rdata["from_family_bond"] = False
+                rdata["events"] = other_evs
+                rdata["type"] = "Бывшие узы / Знакомые"
+            changed = True
+
+    # Сброс устаревшего кэша IC-мнения при изменении анкеты
+    if changed:
+        entry["court_opinion_cache"] = None
+        db_lore["characters"][lid] = entry
+        save_char_lore_db(chat_id, db_lore)
+
+
 def process_wounds_healing(chat_id, user_id, char_obj):
     """Автоматически заживляет раны, чей срок вышел."""
     entry = get_or_create_char_lore_entry(chat_id, user_id, char_obj)
@@ -369,6 +568,7 @@ def process_wounds_healing(chat_id, user_id, char_obj):
     if changed:
         entry["wounds"] = still_active
         entry["health_archive"] = entry.get("health_archive", [])[-25:]
+        entry["court_opinion_cache"] = None
         db = load_char_lore_db(chat_id)
         db["characters"][entry["lore_id"]] = entry
         save_char_lore_db(chat_id, db)
@@ -480,6 +680,7 @@ async def assess_and_add_wound(chat_id, user_id, char_obj, wound_text, context_n
             "notes": notes,
         })
 
+    entry["court_opinion_cache"] = None
     db["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db)
     return entry, title, severity, days, chronic
@@ -561,11 +762,13 @@ async def initialize_character_lore_from_sheet(chat_id, user_id, char_obj, busin
         if not entry["wealth_label"]:
             entry["wealth_label"] = str(char_obj.get("estate") or "Не определено")
 
+    entry["sheet_history_src"] = str(char_obj.get("history") or "").strip()
     entry["initialized"] = True
     db = load_char_lore_db(chat_id)
     db["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db)
-    return entry
+    sync_char_sheet_to_lore(chat_id, user_id, char_obj)
+    return load_char_lore_db(chat_id)["characters"].get(entry["lore_id"], entry)
 
 
 def _find_char_in_chat(chat_id, name_query):
@@ -696,16 +899,28 @@ async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh
     """
     Генерирует и кэширует РОЛЕВОЕ мнение Екатерины II при дворе (IC) + СВЕТСКОЕ ПРОЗВИЩЕ.
     (Прозвище знают ТОЛЬКО Катя и игроки, НПС о нём ничего не знают!).
+    Кэш автоматически сбрасывается при изменении фактов лора, ран, дуэлей, слухов или анкеты.
     """
     entry = get_or_create_char_lore_entry(chat_id, target_uid, char_obj)
+    stats = char_obj.get("stats", {})
+    changes = char_obj.get("changes", {})
+    sig = (
+        f"{char_obj.get('name')}|{char_obj.get('title')}|{char_obj.get('estate')}|"
+        f"{len(entry.get('history', ''))}|{len(entry.get('wounds', []))}|"
+        f"{stats.get('duels_won', 0)}|{stats.get('duels_lost', 0)}|{len(entry.get('duels_lore', ''))}|"
+        f"{len(changes.get('rumors', []))}|{len(changes.get('tragedies', []))}|"
+        f"{len(changes.get('permanent', []))}|{len(char_obj.get('family_bonds', []))}"
+    )
+
     cached = entry.get("court_opinion_cache")
-    if not force_refresh and isinstance(cached, dict) and cached.get("text"):
+    if not force_refresh and isinstance(cached, dict) and cached.get("sig") == sig and cached.get("text"):
         return cached["text"], entry.get("court_nickname", ""), entry.get("court_standing", "Светский нейтралитет")
 
-    history_snip = entry.get("history", "")[:350]
-    duels_snip = entry.get("duels_lore", "")[:200]
-    rep_snip = entry.get("reputation", {}).get("behavior", "")[:200]
+    history_snip = entry.get("history", "")[:400]
+    duels_snip = entry.get("duels_lore", "")[:220]
+    rep_snip = entry.get("reputation", {}).get("behavior", "")[:220]
     wounds_cnt = len(entry.get("wounds", []))
+    rumors_snip = ", ".join(changes.get("rumors", [])[-4:]) or "без особых сплетен"
 
     prompt = f"""
 Ты — императрица Екатерина II (Санкт-Петербург 1838 года).
@@ -713,9 +928,9 @@ async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh
 Персонаж: {char_obj.get('name')} ({char_obj.get('title', '—')}, {char_obj.get('estate', '—')})
 Характер из анкеты: {char_obj.get('personality', '—')}
 Деяния, история и повадки: {history_snip or 'Служит отечеству'}
-Дуэли и поединки: {duels_snip or 'Особых поединков нет'}
-Поведение в свете: {rep_snip or 'Держится по уставу'}
-Ранений/шрамов: {wounds_cnt}
+Дуэли: побед {stats.get('duels_won', 0)}, поражений {stats.get('duels_lost', 0)}. Летопись: {duels_snip or 'нет'}
+Поведение и молва: {rep_snip or 'Держится по уставу'} | Слухи: {rumors_snip}
+Активных ранений: {wounds_cnt}
 
 ТВОЯ ЗАДАЧА:
 1. Придумай или обнови меткое светское прозвище в кавычках (2-4 слова, например «Гроза дуэлей с Мойки», «Муза столичных балов», «Холодный лис»). НПС его не знают — это секретный светский эпитет между тобой и игроками!
@@ -746,7 +961,7 @@ async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh
 
     entry["court_nickname"] = nick
     entry["court_standing"] = stand
-    entry["court_opinion_cache"] = {"text": op_text}
+    entry["court_opinion_cache"] = {"sig": sig, "text": op_text}
     db_lore = load_char_lore_db(chat_id)
     db_lore["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db_lore)
@@ -792,7 +1007,7 @@ async def get_katya_relationship_gossip(chat_id, lid1, lid2):
 
 
 # ==========================
-# Классификация: Ролка vs Флуд
+# Классификация: Ролка vs Флуд и доклейка длинных постов
 # ==========================
 
 _FLOOD_SLANG_WORDS = {
@@ -801,6 +1016,28 @@ _FLOOD_SLANG_WORDS = {
     "ладн", "лан", "блин", "офтоп", "оффтоп", "админ", "мут", "варн", "кик", "пинг", "реп",
     "бот ", "лагает", "дискорд", "тг", "вк ", "рандом", "крч", "хз", "ор ", "ору"
 }
+
+
+def is_recent_rp_continuation(chat_id, tg_user_id, text):
+    """Определяет, является ли короткое сообщение хвостом только что отправленного длинного РП-поста."""
+    if not text:
+        return False
+    raw = text.strip()
+    low = raw.lower()
+    if low.startswith(("/", "//", "((", "))", "!", "*офф*", "[офф]", "(офф")):
+        return False
+    if "http://" in low or "https://" in low or "t.me/" in low:
+        return False
+    if any(w in low for w in _FLOOD_SLANG_WORDS):
+        return False
+
+    meta = LAST_RP_POST_META.get((int(chat_id), int(tg_user_id)))
+    if not meta:
+        return False
+    if time.time() - meta["ts"] > 90:
+        return False
+    # Если предыдущий пост был длинным (близко к разбитию ТГ) — склеиваем!
+    return meta.get("len", 0) >= 1500
 
 
 def classify_and_split_group_message(text, valid_commands):
@@ -866,35 +1103,60 @@ def classify_and_split_group_message(text, valid_commands):
 
 
 def detect_rp_character_for_user(user_id, rp_text):
+    """
+    Определяет, за какого из персонажей игрока написан пост:
+    1) Учитывает префиксы (Имя: / [Имя]), полные слова, основы и сокращения с заглавной буквы (Клео -> Клеопатра).
+    2) Если в одном посте упомянуты оба своих персонажа (Риккардо и Клео) — выбирает того,
+       чьё имя встретилось РАНЬШЕ в посте (или активного при совпадении позиции).
+    """
     chars = get_characters(user_id)
     if not chars:
         return None, False
-
-    t_low = rp_text.lower()
-    matched = []
-    for c in chars:
-        cname = str(c.get("name", "")).strip()
-        if not cname:
-            continue
-        for part in cname.split():
-            p = part.lower().strip(".,!?«»\"'")
-            if len(p) < 3:
-                continue
-            stem = p[:-2] if len(p) >= 7 else (p[:-1] if len(p) >= 5 else p)
-            if re.search(rf'\b{re.escape(stem)}[а-яё]*\b', t_low):
-                matched.append(c)
-                break
-
-    if len(matched) == 1:
-        return matched[0], True
-    if len(matched) > 1:
-        return matched[0], True
 
     db = load_characters()
     act_idx = db.get(user_id + "_active", 0)
     if not isinstance(act_idx, int) or not (0 <= act_idx < len(chars)):
         act_idx = 0
-    return chars[act_idx], False
+    active_char = chars[act_idx]
+
+    t_low = rp_text.lower()
+    # Извлекаем все слова с заглавной буквы >= 4 букв (или >= 3, если стоят в начале/после *) для ловли сокращений типа Клео
+    cap_words = [(m.start(), m.group(0).lower()) for m in re.finditer(r'\b[А-ЯЁA-Z][а-яёa-z]{2,}\b', rp_text)]
+
+    matched = []  # (first_pos, is_not_active, char_obj)
+    for c in chars:
+        cname = str(c.get("name", "")).strip()
+        if not cname:
+            continue
+
+        best_pos = None
+        name_parts = [p.lower().strip(".,!?«»\"'") for p in cname.split() if len(p.strip(".,!?«»\"'")) >= 3]
+        aliases = [str(a).lower().strip() for a in c.get("aliases", []) if len(str(a).strip()) >= 3]
+
+        for p in name_parts + aliases:
+            stem = p[:-2] if len(p) >= 7 else (p[:-1] if len(p) >= 5 else p)
+            m = re.search(rf'\b{re.escape(stem)}[а-яёa-z]*\b', t_low)
+            if m:
+                if best_pos is None or m.start() < best_pos:
+                    best_pos = m.start()
+
+        # Проверка сокращений с заглавной буквы (например «Клео» для «Клеопатра»)
+        if best_pos is None and name_parts:
+            first_name = name_parts[0]
+            for pos_w, cw in cap_words:
+                if len(cw) >= 3 and first_name.startswith(cw) and cw not in ("она", "оно", "они", "его", "ему", "как", "что", "это", "или", "при", "под", "над"):
+                    best_pos = pos_w
+                    break
+
+        if best_pos is not None:
+            is_not_active = 0 if c.get("name") == active_char.get("name") else 1
+            matched.append((best_pos, is_not_active, c))
+
+    if matched:
+        matched.sort(key=lambda x: (x[0], x[1]))
+        return matched[0][2], True
+
+    return active_char, False
 
 
 def record_unmatched_rp_post(user_id, rp_text, tg_name):
@@ -905,7 +1167,9 @@ def record_unmatched_rp_post(user_id, rp_text, tg_name):
 
 
 async def check_rp_identity_mismatch(user_id, char_obj, force_after_creation=False):
-    if not force_after_creation and user_id in MISMATCH_NOTIFIED:
+    now = time.time()
+    last_ts = MISMATCH_COOLDOWN.get(user_id, 0)
+    if not force_after_creation and (now - last_ts) < MISMATCH_COOLDOWN_SEC:
         return None
 
     recent = RECENT_UNMATCHED_RP.get(user_id)
@@ -915,51 +1179,109 @@ async def check_rp_identity_mismatch(user_id, char_obj, force_after_creation=Fal
     rp_sample = "\n---\n".join(item["text"] for item in recent[-2:])
 
     if not char_obj:
-        MISMATCH_NOTIFIED.add(user_id)
+        MISMATCH_COOLDOWN[user_id] = now
+        RECENT_UNMATCHED_RP.pop(user_id, None)
         return (
             "// Постойте, душа моя! Я видела, как вы уже отыгрывали в зале, но вашей анкеты у меня до сих пор нет. "
             "Не сочтите за труд — подайте анкету через /новая_анкета, чтобы я знала, как вас величать!"
         )
 
     prompt = f"""
-Проверь, соответствует ли ролевой пост игрока его анкете (имя и пол).
+Проверь, соответствует ли ролевой пост игрока его активной анкете (имя и пол).
 Анкета: Имя: {char_obj.get('name', '—')}, Пол: {char_obj.get('gender', '—')}
 Пост игрока:
 \"\"\"
 {rp_sample}
 \"\"\"
 
-Если в посте явно другой пол или другое имя — верни mismatch=true. Иначе false.
+Если в посте явно другой пол или другое имя действующего героя — верни mismatch=true. Иначе false.
 Ответь СТРОГО JSON: {{"mismatch": false, "rp_clue": ""}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
-    MISMATCH_NOTIFIED.add(user_id)
+    MISMATCH_COOLDOWN[user_id] = now
 
     if isinstance(data, dict) and data.get("mismatch"):
         clue = str(data.get("rp_clue") or "другого персонажа").strip()
         RECENT_UNMATCHED_RP.pop(user_id, None)
         return (
-            f"// Анкетка хороша, милая, но я заметила, что недавно вы ролили за {html.escape(clue)} — "
-            f"вы точно отыгрывали именно за <b>{html.escape(char_obj.get('name', 'этого персонажа'))}</b>? "
-            f"Если у вас несколько героев, обязательно добавьте вторую анкету через /новая_анкета!"
+            f"// Анкетка хороша, милая, но я заметила, что вы отыгрывали за <i>{html.escape(clue)}</i>, "
+            f"а активным сейчас стоит <b>{html.escape(char_obj.get('name', 'другой персонаж'))}</b>. "
+            f"Если персонажей несколько — не забывайте переключаться через /мои_персонажи или добавить второго через /новая_анкета!"
         )
     return None
 
 
 # ==========================
-# Запись и сжатие памяти
+# Запись, склейка, редактирование и сжатие памяти
 # ==========================
 
-def append_group_rp_message(chat_id, char_name, rp_text, msg_id=None):
+def append_group_rp_message(chat_id, char_name, rp_text, msg_id=None, tg_user_id=None):
     key = f"rp:{chat_id}"
     hist = get_memory(key)
-    tag = f"[msg:{msg_id}] " if msg_id else ""
     snippet = rp_text.strip()
-    if len(snippet) > 550:
-        snippet = snippet[:547] + "..."
-    hist.append(f"{tag}[{_today_tag()} | {char_name}]: {snippet}")
+    now = time.time()
+
+    # Склейка многочастного длинного РП-поста от одного игрока (Часть 1/2 + Часть 2/2)
+    if tg_user_id is not None and msg_id is not None:
+        meta = LAST_RP_POST_META.get((int(chat_id), int(tg_user_id)))
+        if meta and (now - meta["ts"] <= 90) and meta.get("len", 0) >= 1500 and meta.get("char_name") == char_name:
+            prev_tag = f"[msg:{meta['msg_id']}]"
+            for idx in range(len(hist) - 1, -1, -1):
+                if prev_tag in str(hist[idx]):
+                    combined = f"[msg:{msg_id}] " + str(hist[idx]) + "\n" + snippet
+                    if len(combined) > RP_POST_MAX_LEN + 120:
+                        combined = combined[:RP_POST_MAX_LEN + 117] + "..."
+                    hist[idx] = combined
+                    LAST_RP_POST_META[(int(chat_id), int(tg_user_id))] = {
+                        "ts": now,
+                        "msg_id": msg_id,
+                        "char_name": char_name,
+                        "len": meta["len"] + len(snippet),
+                    }
+                    SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+                    return
+
+    tag = f"[msg:{msg_id}] " if msg_id else ""
+    if len(snippet) > RP_POST_MAX_LEN:
+        snippet = snippet[:RP_POST_MAX_LEN - 3] + "..."
+    hist.append(f"{tag}[{_now_msk_time_tag()} | {char_name}]: {snippet}")
+
+    if tg_user_id is not None and msg_id is not None:
+        LAST_RP_POST_META[(int(chat_id), int(tg_user_id))] = {
+            "ts": now,
+            "msg_id": msg_id,
+            "char_name": char_name,
+            "len": len(rp_text.strip()),
+        }
     SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+
+
+def update_group_rp_message(chat_id, msg_id, char_name, new_rp_text):
+    """Обновляет отредактированный РП-пост в памяти, сохраняя исходную метку времени."""
+    key = f"rp:{chat_id}"
+    hist = get_memory(key)
+    tag_needle = f"[msg:{msg_id}]"
+    snippet = new_rp_text.strip()
+    if len(snippet) > RP_POST_MAX_LEN:
+        snippet = snippet[:RP_POST_MAX_LEN - 3] + "..."
+
+    for idx in range(len(hist) - 1, -1, -1):
+        s = str(hist[idx])
+        if tag_needle in s:
+            tags = " ".join(re.findall(r'\[msg:\d+\]', s))
+            m_hdr = re.search(r'\[([^\]]+?\|[^\]]+?)\]:', s)
+            if m_hdr:
+                time_part = m_hdr.group(1).split("|")[0].strip()
+                hdr = f"[{time_part} | {char_name}]"
+            else:
+                hdr = f"[{_now_msk_time_tag()} | {char_name}]"
+            hist[idx] = f"{tags} {hdr}: {snippet}".strip()
+            USER_MEMORY[key] = hist
+            save_memory(key)
+            SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+            return True
+    return False
 
 
 def append_group_flood_message(chat_id, speaker_label, flood_text, msg_id=None):
@@ -967,9 +1289,28 @@ def append_group_flood_message(chat_id, speaker_label, flood_text, msg_id=None):
     hist = get_memory(key)
     tag = f"[msg:{msg_id}] " if msg_id else ""
     snippet = flood_text.strip()
-    if len(snippet) > 350:
-        snippet = snippet[:347] + "..."
-    hist.append(f"{tag}[{speaker_label}]: {snippet}")
+    if len(snippet) > 450:
+        snippet = snippet[:447] + "..."
+    hist.append(f"{tag}[{_get_msk_now().strftime('%H:%M МСК')} | {speaker_label}]: {snippet}")
+    SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+
+
+def update_group_flood_message(chat_id, msg_id, speaker_label, new_flood_text):
+    key = f"flood:{chat_id}"
+    hist = get_memory(key)
+    tag_needle = f"[msg:{msg_id}]"
+    snippet = new_flood_text.strip()
+    if len(snippet) > 450:
+        snippet = snippet[:447] + "..."
+    for idx in range(len(hist) - 1, -1, -1):
+        s = str(hist[idx])
+        if tag_needle in s:
+            hist[idx] = f"[msg:{msg_id}] [{_get_msk_now().strftime('%H:%M МСК')} | {speaker_label}]: {snippet}"
+            USER_MEMORY[key] = hist
+            save_memory(key)
+            SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+            return True
+    return False
 
 
 async def compress_personal_memory(user_id, limit=50):
@@ -1025,16 +1366,20 @@ async def compress_rp_and_extract_lore(chat_id):
     prompt = f"""
 Ты — архивариус ролевой игры «Петербург 1838 года».
 Проанализируй блок старых ролевых постов и:
-1. Составь связную сюжетную выжимку `summary`.
-2. Вытащи реальные факты:
-   - `world_chronicle`: 0–2 события для Хроники ролевой.
-   - `grand_event`: {{"category": "major"|"ball"|"scandal", "text": "..."}} (или null).
+1. Составь связную сюжетную выжимку `summary` (с указанием времени/локаций сцен).
+2. Вытащи реальные факты и оцени уровень их огласки (`visibility`):
+   - "public" = произошло при свидетелях / громко в свете
+   - "local" = видели лишь немногие в одном месте/заведении
+   - "secret" = тайный сговор, личная тайна без свидетелей
+   Поля JSON:
+   - `world_chronicle`: массив {{"text": "...", "visibility": "public"|"local"|"secret"}} (0–2 события).
+   - `grand_event`: {{"category": "major"|"ball"|"scandal", "text": "...", "visibility": "public"|"local"}} (или null).
    - `char_updates`: массив {{"name": "Точное имя", "field": "history"|"childhood"|"wound"|"heal_wound"|"reputation", "text": "..."}} для персонажей [{', '.join(char_names)}].
    - `relation_updates`: массив {{"char1": "...", "char2": "...", "type": "...", "event": "..."}}.
 
 Посты:
 \"\"\"
-{posts_block[:12000]}
+{posts_block[:15000]}
 \"\"\"
 Ответь СТРОГО чистым JSON:
 {{
@@ -1054,14 +1399,16 @@ async def compress_rp_and_extract_lore(chat_id):
     save_memory(key)
 
     for wc in data.get("world_chronicle") or []:
-        if isinstance(wc, str) and wc.strip():
-            add_world_lore_entry(chat_id, "chronicle", wc.strip())
+        if isinstance(wc, dict) and wc.get("text"):
+            add_world_lore_entry(chat_id, "chronicle", str(wc["text"]).strip(), visibility=wc.get("visibility", "public"))
+        elif isinstance(wc, str) and wc.strip():
+            add_world_lore_entry(chat_id, "chronicle", wc.strip(), visibility="public")
 
     ge = data.get("grand_event")
     if isinstance(ge, dict) and ge.get("text"):
         cat_map = {"ball": "grand_balls", "scandal": "grand_scandals", "major": "grand_major"}
         sec = cat_map.get(str(ge.get("category", "major")).lower(), "grand_major")
-        add_world_lore_entry(chat_id, sec, str(ge["text"]).strip())
+        add_world_lore_entry(chat_id, sec, str(ge["text"]).strip(), visibility=ge.get("visibility", "public"))
 
     db_lore = load_char_lore_db(chat_id)
     lore_changed = False
@@ -1103,6 +1450,8 @@ async def compress_rp_and_extract_lore(chat_id):
                 )
                 lore_changed = True
 
+        if lore_changed:
+            entry["court_opinion_cache"] = None
         db_lore["characters"][lid] = entry
 
     for ru in data.get("relation_updates") or []:
@@ -1144,7 +1493,22 @@ async def compress_rp_and_extract_lore(chat_id):
 # Добавление и правка Лора
 # ==========================
 
-async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_flag, target_uid, target_char, section_hint, raw_fact):
+async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_flag, target_uid, target_char, section_hint, raw_fact, visibility_hint="public"):
+    sec = (section_hint or "").lower().strip()
+    vis = _normalize_visibility(visibility_hint)
+
+    # Авто-распознавание пометки секретности в тексте
+    fact_clean = raw_fact.strip()
+    m_vis = re.match(r'^(тайно|секретно|локально|в узком кругу|публично)[:\s]+([\s\S]+)$', fact_clean, re.IGNORECASE)
+    if m_vis:
+        vis = _normalize_visibility(m_vis.group(1))
+        fact_clean = m_vis.group(2).strip()
+
+    # Если добавляют в общие слухи города
+    if any(w in sec for w in ["слух", "город", "свет", "новост"]) and not target_char:
+        add_world_lore_entry(chat_id, "rumors", fact_clean, visibility=vis)
+        return True, f"// 🗣️ Записала в столичные слухи ({'тайно' if vis == 'secret' else ('локально' if vis == 'local' else 'публично')})!"
+
     if not target_char:
         return False, "// Не нашла такого персонажа в реестре, милая."
 
@@ -1152,7 +1516,6 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
     owner_tg = int(target_uid.split(":")[1]) if ":" in str(target_uid) else None
     is_owner_of_char = (owner_tg == int(sender_tg_id))
 
-    sec = (section_hint or "").lower().strip()
     is_relation = any(w in sec for w in ["отношен", "связ", "друж", "враж", "любов", "rel"])
 
     if not is_relation and not is_admin_flag and not is_owner_of_char:
@@ -1162,7 +1525,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
         all_db = load_characters()
         prefix = f"{chat_id}:"
         second_uid, second_char = None, None
-        fact_low = raw_fact.lower()
+        fact_low = fact_clean.lower()
         for uid, chars in all_db.items():
             if uid.endswith("_active") or not uid.startswith(prefix) or not chars:
                 continue
@@ -1196,7 +1559,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
 Красиво оформи на русском языке историю отношений между двумя персонажами (Петербург 1838 года), НИЧЕГО НЕ ВЫДУМЫВАЯ.
 Персонажи: {target_char.get('name')} и {second_char.get('name')}
 Текущее описание: {existing_rel.get('summary') or 'пока не описано'}
-Новый факт: "{raw_fact}"
+Новый факт: "{fact_clean}"
 
 Ответь СТРОГО JSON:
 {{"type": "краткий статус связи", "summary": "обновлённое связное описание", "event": "1 строчка-событие"}}
@@ -1205,11 +1568,11 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
         data = parse_json_from_gemini(raw) if raw and not err else None
         if isinstance(data, dict):
             existing_rel["type"] = str(data.get("type") or existing_rel.get("type") or "Знакомые")[:50]
-            existing_rel["summary"] = str(data.get("summary") or raw_fact).strip()
-            ev = str(data.get("event") or raw_fact).strip()
+            existing_rel["summary"] = str(data.get("summary") or fact_clean).strip()
+            ev = str(data.get("event") or fact_clean).strip()
         else:
-            existing_rel["summary"] = (existing_rel.get("summary", "") + f"\n{raw_fact}").strip()
-            ev = raw_fact[:180]
+            existing_rel["summary"] = (existing_rel.get("summary", "") + f"\n{fact_clean}").strip()
+            ev = fact_clean[:180]
 
         existing_rel["char1_id"] = lid1
         existing_rel["char2_id"] = lid2
@@ -1221,7 +1584,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
         return True, f"// 🤝 Записала в карточку отношений между <b>{html.escape(target_char.get('name'))}</b> и <b>{html.escape(second_char.get('name'))}</b>!"
 
     if any(w in sec for w in ["болез", "ран", "травм", "здоров", "недуг"]):
-        _, w_title, w_sev, w_days, w_chr = await assess_and_add_wound(chat_id, target_uid, target_char, raw_fact)
+        _, w_title, w_sev, w_days, w_chr = await assess_and_add_wound(chat_id, target_uid, target_char, fact_clean)
         term_str = "хроническое" if w_chr else f"около {w_days} дн."
         return True, f"// 🩺 Записала в лор болезней <b>{html.escape(target_char.get('name'))}</b>: «{html.escape(w_title)}» ({w_sev}, {term_str})."
 
@@ -1250,7 +1613,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
     prompt = f"""
 Красиво дополни раздел «{label_ru}» персонажа {target_char.get('name')}. Ничего не выдумывай!
 Что было: "{cur_val}"
-Новый факт: "{raw_fact}"
+Новый факт: "{fact_clean}"
 
 Ответь СТРОГО чистым JSON:
 """
@@ -1269,14 +1632,15 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
                 if data.get(k):
                     rep[k] = str(data[k]).strip()
         else:
-            rep["behavior"] = (rep.get("behavior", "") + f" {raw_fact}").strip()
+            rep["behavior"] = (rep.get("behavior", "") + f" {fact_clean}").strip()
     else:
         if isinstance(data, dict) and data.get("text"):
             entry[target_field] = str(data["text"]).strip()
         else:
-            entry[target_field] = (cur_val + f"\n• {raw_fact}").strip() if cur_val else raw_fact
+            entry[target_field] = (cur_val + f"\n• {fact_clean}").strip() if cur_val else fact_clean
 
     entry["initialized"] = True
+    entry["court_opinion_cache"] = None
     db_lore["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db_lore)
     return True, f"// 📜 Успешно дополнила {label_ru} персонажа <b>{html.escape(target_char.get('name'))}</b>!"
@@ -1285,7 +1649,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
 async def apply_admin_world_lore_edit(chat_id, instruction_text):
     wl = load_world_lore(chat_id)
     snapshot = {
-        k: [{"id": e["id"], "date": e.get("date", ""), "title": e.get("title", ""), "text": e["text"][:350]} for e in wl.get(k, [])[-15:]]
+        k: [{"id": e["id"], "date": e.get("date", ""), "title": e.get("title", ""), "visibility": e.get("visibility", "public"), "text": e["text"][:350]} for e in wl.get(k, [])[-15:]]
         for k in ("chronicle", "grand_major", "grand_balls", "grand_scandals", "rumors", "canon")
     }
     prompt = f"""
@@ -1294,7 +1658,7 @@ async def apply_admin_world_lore_edit(chat_id, instruction_text):
 Указание: "{instruction_text}"
 
 Ответь СТРОГО JSON:
-{{"action": "add"|"edit"|"delete", "section": "chronicle", "id": "", "title": "", "text": "..."}}
+{{"action": "add"|"edit"|"delete", "section": "chronicle", "id": "", "title": "", "visibility": "public"|"local"|"secret", "text": "..."}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
@@ -1308,6 +1672,7 @@ async def apply_admin_world_lore_edit(chat_id, instruction_text):
     eid = str(data.get("id") or "").strip()
     new_text = str(data.get("text") or "").strip()
     new_title = str(data.get("title") or "").strip()
+    vis = _normalize_visibility(data.get("visibility", "public"))
 
     if act == "delete" and eid:
         for s_k in ("chronicle", "grand_major", "grand_balls", "grand_scandals", "rumors", "canon"):
@@ -1323,13 +1688,14 @@ async def apply_admin_world_lore_edit(chat_id, instruction_text):
             for e in wl[s_k]:
                 if e.get("id") == eid:
                     e["text"] = new_text
+                    e["visibility"] = vis
                     if new_title and s_k == "canon":
                         e["title"] = new_title
                     save_world_lore(chat_id, wl)
                     return True, "// ✏️ Запись в общем лоре обновлена!"
 
     if new_text:
-        add_world_lore_entry(chat_id, sec, new_text, title=new_title or None)
+        add_world_lore_entry(chat_id, sec, new_text, title=new_title or None, visibility=vis)
         return True, "// 📜 Новая запись добавлена в общий лор!"
     return False, "// Пустой текст для изменения."
 
@@ -1363,6 +1729,7 @@ async def apply_admin_char_lore_edit(chat_id, target_uid, target_char, instructi
         entry["wounds"] = [w for w in entry.get("wounds", []) if rm_w not in w.get("title", "").lower()]
 
     entry["initialized"] = True
+    entry["court_opinion_cache"] = None
     db_lore["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db_lore)
     return True, f"// ✏️ Лор персонажа <b>{html.escape(target_char.get('name'))}</b> изменён администрацией!"
@@ -1378,6 +1745,7 @@ def get_lore_root_markup(owner_id):
             InlineKeyboardButton("📜 Обычный лор", callback_data=f"lore:world:chronicle:0:{owner_id}"),
             InlineKeyboardButton("👤 Лор персонажей", callback_data=f"lore:clist:0:{owner_id}"),
         ],
+        [InlineKeyboardButton("🗣️ Что известно свету? (Анти-МГ)", callback_data=f"lore:rumors_digest:{owner_id}")],
         [InlineKeyboardButton("❌ Закрыть", callback_data=f"reg:close:{owner_id}")],
     ])
 
@@ -1394,9 +1762,15 @@ def _world_section_meta(sec):
     return mapping.get(sec, mapping["chronicle"])
 
 
-def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_admin_flag=False):
+def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_admin_flag=False, is_private=False):
     wl = load_world_lore(chat_id)
-    items = wl.get(section, [])
+    all_items = wl.get(section, [])
+    # В группе тайные ("secret") записи скрыты, чтобы игроки не спойлерили! Админ видит их в ЛС.
+    if is_admin_flag and is_private:
+        items = all_items
+    else:
+        items = [it for it in all_items if it.get("visibility", "public") != "secret"]
+
     title_hdr, empty_msg = _world_section_meta(section)
 
     per_page = 1 if section == "canon" else 6
@@ -1414,7 +1788,9 @@ def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_adm
                 lines.append(f"{t_part}{it.get('text', '')}")
             else:
                 dt = html.escape(str(it.get("date", "1838")))
-                lines.append(f"<b>{idx}. [{dt}]</b> {html.escape(str(it.get('text', '')))}")
+                vis = it.get("visibility", "public")
+                vis_badge = "🕵️ " if vis == "secret" else ("🏠 " if vis == "local" else "")
+                lines.append(f"<b>{idx}. {vis_badge}[{dt}]</b> {html.escape(str(it.get('text', '')))}")
         body_text = "\n\n".join(lines)
 
     if len(body_text) > 3300:
@@ -1449,11 +1825,14 @@ def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_adm
         InlineKeyboardButton("📖 Канон 1838", callback_data=f"lore:world:canon:0:{owner_id}"),
     ])
 
-    tools_row = [InlineKeyboardButton("🔍 Поиск по лору", callback_data=f"lore:wsearch:{owner_id}")]
+    tools_row = [
+        InlineKeyboardButton("🔍 Поиск", callback_data=f"lore:wsearch:{owner_id}"),
+        InlineKeyboardButton("🗣️ Молва света", callback_data=f"lore:rumors_digest:{owner_id}"),
+    ]
     if is_admin_flag:
         tools_row.append(InlineKeyboardButton("➕ Добавить", callback_data=f"lore:wadd:{section}:{owner_id}"))
         if items:
-            tools_row.append(InlineKeyboardButton("✏️/🗑️ Правка", callback_data=f"lore:wmanage:{section}:{page}:{owner_id}"))
+            tools_row.append(InlineKeyboardButton("✏️/🗑️", callback_data=f"lore:wmanage:{section}:{page}:{owner_id}"))
     rows.append(tools_row)
 
     rows.append([
@@ -1463,7 +1842,7 @@ def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_adm
     return text_out, InlineKeyboardMarkup(rows)
 
 
-def search_world_lore_text(chat_id, query_str):
+def search_world_lore_text(chat_id, query_str, include_secrets=False):
     wl = load_world_lore(chat_id)
     q = query_str.lower().strip()
     if not q:
@@ -1480,6 +1859,8 @@ def search_world_lore_text(chat_id, query_str):
     hits = []
     for sec_key, sec_name in sections:
         for e in wl.get(sec_key, []):
+            if not include_secrets and e.get("visibility", "public") == "secret":
+                continue
             hay = f"{e.get('title', '')} {e.get('date', '')} {e.get('text', '')}".lower()
             if q in hay:
                 dt = e.get("date") or e.get("title") or ""
@@ -1567,7 +1948,7 @@ async def build_char_lore_card_view(
     chat_id, target_uid, char_obj, clicker_tg_id, is_admin_flag,
     tab="history", rel_page=0, businesses_list=None
 ):
-    """Формирует карточку лора персонажа со светским прозвищем, показателями и отдельными мнениями."""
+    """Формирует карточку лора персонажа со светским прозвищем, показателями, синхронизированной семьёй и мнениями."""
     entry = await initialize_character_lore_from_sheet(chat_id, target_uid, char_obj, businesses_list=businesses_list)
     entry, healed = process_wounds_healing(chat_id, target_uid, char_obj)
     lid = entry["lore_id"]
@@ -1604,6 +1985,8 @@ async def build_char_lore_card_view(
                 _, _, other_char = find_char_by_lore_id(chat_id, other_id)
                 if other_char:
                     char_relations.append((other_id, other_char.get("name", "Неизвестный"), rdata))
+
+    npc_family_bonds = [b for b in char_obj.get("family_bonds", []) if b.get("type") == "npc"]
 
     body = ""
     extra_rows = []
@@ -1651,7 +2034,9 @@ async def build_char_lore_card_view(
     elif tab == "reputation":
         rep = entry.get("reputation", {})
         rumors = char_obj.get("changes", {}).get("rumors", [])
-        rum_txt = ", ".join(rumors) if rumors else "свежих сплетен не замечено"
+        r_vis = char_obj.get("rumor_visibility", {})
+        pub_rumors = [r for r in rumors if r_vis.get(r, "public") != "secret"]
+        rum_txt = ", ".join(pub_rumors) if pub_rumors else "свежих открытых сплетен не замечено"
         body = (
             f"🌟 <b>Светская репутация в Петербурге:</b>\n\n"
             f"• <b>О внешности:</b> {html.escape(rep.get('appearance') or 'Сведения уточняются.')}\n"
@@ -1661,33 +2046,44 @@ async def build_char_lore_card_view(
             f"🗣️ <b>Актуальная молва:</b> <i>{html.escape(rum_txt)}</i>"
         )
     elif tab == "relations":
-        if not char_relations:
-            body = "🤝 <b>Отношения с другими персонажами:</b>\n<i>У этого героя пока не зафиксировано личных историй с другими персонажами чата.</i>"
-        else:
-            per_p = 5
-            tot_p = max(1, (len(char_relations) + per_p - 1) // per_p)
-            rel_page = max(0, min(rel_page, tot_p - 1))
-            sl = char_relations[rel_page * per_p:(rel_page + 1) * per_p]
-            body = (
-                f"🤝 <b>Отношения с персонажами (Стр. {rel_page + 1}/{tot_p}):</b>\n"
-                f"<i>Нажмите на связь ниже, чтобы открыть карточку отношений и царские сплетни:</i>"
+        parts = []
+        if npc_family_bonds:
+            fam_lines = "\n".join(
+                f"• <b>{html.escape(str(b.get('role', 'Близкий')))}:</b> {html.escape(str(b.get('name', '—')))} <i>(НПС, {html.escape(str(b.get('estate', '—')))})</i>"
+                for b in npc_family_bonds
             )
-            for o_id, o_name, rdata in sl:
-                rtype = rdata.get("type", "Связь")
-                extra_rows.append([InlineKeyboardButton(f"🤝 {o_name} ({rtype})"[:42], callback_data=f"lore:crel:{lid}:{o_id}:{clicker_tg_id}")])
-            if tot_p > 1:
-                nav = []
-                if rel_page > 0:
-                    nav.append(InlineKeyboardButton("⬅️", callback_data=f"lore:cview:{lid}:relations:{rel_page - 1}:{clicker_tg_id}"))
-                nav.append(InlineKeyboardButton(f"{rel_page + 1}/{tot_p}", callback_data=f"reg:noop:{clicker_tg_id}"))
-                if rel_page < tot_p - 1:
-                    nav.append(InlineKeyboardButton("➡️", callback_data=f"lore:cview:{lid}:relations:{rel_page + 1}:{clicker_tg_id}"))
-                extra_rows.append(nav)
+            parts.append(f"👨‍👩‍👧 <b>Семья и близкие НПС:</b>\n{fam_lines}")
+
+        if not char_relations and not npc_family_bonds:
+            body = "🤝 <b>Отношения и семья:</b>\n<i>У этого героя пока не зафиксировано связей с другими персонажами чата или семейными НПС.</i>"
+        else:
+            if char_relations:
+                per_p = 5
+                tot_p = max(1, (len(char_relations) + per_p - 1) // per_p)
+                rel_page = max(0, min(rel_page, tot_p - 1))
+                sl = char_relations[rel_page * per_p:(rel_page + 1) * per_p]
+                parts.append(
+                    f"🤝 <b>Отношения с персонажами (Стр. {rel_page + 1}/{tot_p}):</b>\n"
+                    f"<i>Нажмите на связь ниже, чтобы открыть карточку отношений и царские сплетни:</i>"
+                )
+                for o_id, o_name, rdata in sl:
+                    rtype = rdata.get("type", "Связь")
+                    extra_rows.append([InlineKeyboardButton(f"🤝 {o_name} ({rtype})"[:42], callback_data=f"lore:crel:{lid}:{o_id}:{clicker_tg_id}")])
+                if tot_p > 1:
+                    nav = []
+                    if rel_page > 0:
+                        nav.append(InlineKeyboardButton("⬅️", callback_data=f"lore:cview:{lid}:relations:{rel_page - 1}:{clicker_tg_id}"))
+                    nav.append(InlineKeyboardButton(f"{rel_page + 1}/{tot_p}", callback_data=f"reg:noop:{clicker_tg_id}"))
+                    if rel_page < tot_p - 1:
+                        nav.append(InlineKeyboardButton("➡️", callback_data=f"lore:cview:{lid}:relations:{rel_page + 1}:{clicker_tg_id}"))
+                    extra_rows.append(nav)
+            body = "\n\n".join(parts)
             extra_rows.append([InlineKeyboardButton("⬅️ К истории персонажа", callback_data=f"lore:cview:{lid}:history:0:{clicker_tg_id}")])
 
     text_out = f"{header}{healed_note}<blockquote expandable>{body[:3000]}</blockquote>"
 
     rows = list(extra_rows)
+    total_rel_cnt = len(char_relations) + len(npc_family_bonds)
     rows.append([
         InlineKeyboardButton("📖 История", callback_data=f"lore:cview:{lid}:history:0:{clicker_tg_id}"),
         InlineKeyboardButton("👶 Детство", callback_data=f"lore:cview:{lid}:childhood:0:{clicker_tg_id}"),
@@ -1696,10 +2092,9 @@ async def build_char_lore_card_view(
     rows.append([
         InlineKeyboardButton("⚔️ Дуэли", callback_data=f"lore:cview:{lid}:duels:0:{clicker_tg_id}"),
         InlineKeyboardButton("🌟 Репутация", callback_data=f"lore:cview:{lid}:reputation:0:{clicker_tg_id}"),
-        InlineKeyboardButton(f"🤝 Связи ({len(char_relations)})", callback_data=f"lore:cview:{lid}:relations:0:{clicker_tg_id}"),
+        InlineKeyboardButton(f"🤝 Связи ({total_rel_cnt})", callback_data=f"lore:cview:{lid}:relations:0:{clicker_tg_id}"),
     ])
 
-    # Разделение мнений: Ролевое мнение при дворе (IC) и Личное во флуде (OOC)
     act_row = [
         InlineKeyboardButton("🎭 При дворе (Ролевая)", callback_data=f"lore:op_ic:{lid}:{clicker_tg_id}"),
         InlineKeyboardButton("💬 За кулисами (Флуд)", callback_data=f"lore:op_ooc:{lid}:{clicker_tg_id}"),
@@ -1781,12 +2176,12 @@ def transfer_character_and_lore(chat_id, lore_id, new_tg_user_id):
 
 
 # ==========================
-# Команда «Что происходит?» (/сцена)
+# Команда «Что происходит?» (/сцена) — 2 свернутые цитаты + параллельные сцены
 # ==========================
 
 def is_scene_query(lower_text):
     triggers = [
-        "/сцена", "/что_происходит",
+        "/сцена", "/что_происходит", "/scene",
         "катя что происходит", "катя, что происходит",
         "катя а что происходит", "катя, а что происходит",
         "катя где все", "катя, где все",
@@ -1802,41 +2197,97 @@ async def generate_scene_summary(chat_id, requester_char, active_duels_dict=None
     dear = "дорогой" if any(w in gender for w in ["муж", "м", "мужской", "парень", "мальчик"]) else "дорогая"
 
     rp_hist = get_memory(f"rp:{chat_id}")
-    marker = f"{len(rp_hist)}::{rp_hist[-1][:80] if rp_hist else ''}"
-    cached = SCENE_SUMMARY_CACHE.get(int(chat_id))
-    if cached and cached.get("marker") == marker:
-        return f"// Ну смотри, {dear}...\n\n{cached['text']}"
+    flood_hist = get_memory(f"flood:{chat_id}")
 
-    if not rp_hist:
-        return f"// Ну смотри, {dear}, в ролевой пока тишина — свежих сцен ещё не было."
-
-    recent_posts = "\n".join(str(x) for x in rp_hist[-14:])
     duel_note = ""
     if active_duels_dict:
         d_lines = [f"{d['p1_name']} против {d['p2_uname']}" for d in active_duels_dict.values()]
         if d_lines:
             duel_note = "\nАктивные дуэли сейчас: " + "; ".join(d_lines)
 
+    rp_tail_marker = rp_hist[-1][:80] if rp_hist else ""
+    flood_tail_marker = flood_hist[-1][:80] if flood_hist else ""
+    marker = f"{len(rp_hist)}:{rp_tail_marker}|{len(flood_hist)}:{flood_tail_marker}|{duel_note}"
+
+    cached = SCENE_SUMMARY_CACHE.get(int(chat_id))
+    if cached and cached.get("marker") == marker:
+        return f"// Ну смотри, {dear}...\n\n{cached['text']}"
+
+    if not rp_hist and not flood_hist:
+        return f"// Ну смотри, {dear}, и в ролевой, и во флуде пока тишина — свежих разговоров ещё не было."
+
+    recent_rp = "\n".join(str(x) for x in rp_hist[-22:]) if rp_hist else "Свежих ролевых постов нет."
+    recent_flood = "\n".join(str(x) for x in flood_hist[-28:]) if flood_hist else "Во флуде сейчас тихо."
+    now_msk_str = _get_msk_now().strftime("%H:%M МСК")
+
     prompt = f"""
-Ты — императрица Екатерина II. На основе последних ролевых постов сделай КОРОТКУЮ сводку:
-- Кто из персонажей сейчас активен в сцене,
-- В каких локациях они находятся,
-- Что именно сейчас происходит.
-Не начинай с приветствий, выдай саму сводку (4–7 предложений).
+Ты — императрица Екатерина II. Текущее время: {now_msk_str}.
+Сделай ДВЕ отдельные короткие сводки:
+1. По ролевым постам (`rp_scenes`): РАЗДЕЛИ параллельные сцены в разных локациях/ветках! Для каждой активной сцены укажи:
+   - локацию/место,
+   - участников,
+   - время последнего поста по МСК (из меток постов),
+   - что именно там сейчас происходит и на ком остановилось (2–3 предложения).
+   Если все в одной сцене — выдай 1 элемент; если идут 2–3 параллельные сцены — выдай каждую отдельно!
+2. По флуду (`flood_summary`): кратко (2–4 предложения), о чём сейчас болтают или что обсуждают игроки за кадром.
 {duel_note}
 
-Посты ролевой:
+ПОСТЫ РОЛЕВОЙ:
 \"\"\"
-{recent_posts}
+{recent_rp[:11000]}
 \"\"\"
+
+СООБЩЕНИЯ ФЛУДА:
+\"\"\"
+{recent_flood[:6000]}
+\"\"\"
+
+Ответь СТРОГО чистым JSON:
+{{
+  "rp_scenes": [
+    {{"location": "Локация / Сцена", "participants": "Имена", "last_time": "ЧЧ:ММ МСК", "summary": "Суть происходящего"}}
+  ],
+  "flood_summary": "Краткая сводка флуда"
+}}
 """
-    ans, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
-    if err or not ans:
+    raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
+    data = parse_json_from_gemini(raw) if raw and not err else None
+
+    if not isinstance(data, dict):
         return f"// Прости, {dear}, вестовые с докладом о сцене заблудились по дороге."
 
-    ans = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', ans).strip()
-    SCENE_SUMMARY_CACHE[int(chat_id)] = {"marker": marker, "text": ans}
-    return f"// Ну смотри, {dear}...\n\n{ans}"
+    rp_scenes = data.get("rp_scenes") or []
+    if not rp_hist:
+        rp_block = "<i>В ролевой пока тишина — свежих сцен ещё не было.</i>"
+    elif isinstance(rp_scenes, list) and rp_scenes:
+        sc_lines = []
+        for idx_s, sc in enumerate(rp_scenes, 1):
+            if not isinstance(sc, dict):
+                continue
+            loc = html.escape(str(sc.get("location") or "Петербург"))
+            who = html.escape(str(sc.get("participants") or "Уточняется"))
+            tm = html.escape(str(sc.get("last_time") or now_msk_str))
+            sm = html.escape(str(sc.get("summary") or ""))
+            prefix_n = f"<b>{idx_s}. 📍 {loc}</b>" if len(rp_scenes) > 1 else f"<b>📍 {loc}</b>"
+            sc_lines.append(f"{prefix_n} <i>({tm})</i>\n👥 <b>Участники:</b> {who}\n{sm}")
+        rp_block = "\n\n".join(sc_lines) if sc_lines else "<i>События уточняются.</i>"
+    else:
+        rp_block = "<i>Свежих сцен пока не разобрано.</i>"
+
+    flood_txt = str(data.get("flood_summary") or "").strip()
+    if not flood_hist:
+        flood_block = "<i>Во флуде сейчас тихо.</i>"
+    else:
+        flood_block = html.escape(flood_txt or "Игроки перекидываются парой слов за кадром.")
+
+    combined = (
+        f"🎭 <b>В ролевой сейчас:</b>\n"
+        f"<blockquote expandable>{rp_block[:1800]}</blockquote>\n\n"
+        f"💬 <b>Во флуде сейчас:</b>\n"
+        f"<blockquote expandable>{flood_block[:1200]}</blockquote>"
+    )
+    SCENE_SUMMARY_CACHE[int(chat_id)] = {"marker": marker, "text": combined}
+    return f"// Ну смотри, {dear}...\n\n{combined}"
 
 
 # ==========================
@@ -1955,7 +2406,7 @@ async def cleanup_expired_pending_duels(bot):
 
 
 # ==========================
-# Откат ролевого поста и плашка отношений
+# Откат ролевого поста и массовый откат сцены + плашка отношений
 # ==========================
 
 def is_rollback_trigger(lower_text):
@@ -1963,6 +2414,131 @@ def is_rollback_trigger(lower_text):
         "катя забудь про это", "катя, забудь про это",
         "катя откати это", "катя, откати это",
     ])
+
+
+def is_scene_rollback_trigger(lower_text):
+    triggers = [
+        "/откат_сцены",
+        "катя откати сцену", "катя, откати сцену",
+        "катя откати с этого поста", "катя, откати с этого поста",
+        "катя забудь сцену", "катя, забудь сцену",
+    ]
+    if any(lower_text == t or lower_text.startswith(t + " ") for t in triggers):
+        return True
+    if re.search(r'катя,?\s+(?:откати|забудь)\s+последн\w+\s+\d+\s+пост', lower_text):
+        return True
+    return False
+
+
+def _resolve_char_owner_tg(chat_id, char_name):
+    all_db = load_characters()
+    prefix = f"{chat_id}:"
+    cn_low = str(char_name or "").strip().lower()
+    if not cn_low:
+        return None
+    for uid, chars in all_db.items():
+        if uid.endswith("_active") or not uid.startswith(prefix) or not chars:
+            continue
+        for c in chars:
+            if str(c.get("name", "")).strip().lower() == cn_low:
+                tg_part = uid.split(":", 1)[1]
+                if tg_part.isdigit():
+                    return int(tg_part)
+    return None
+
+
+def collect_scene_rollback_targets(chat_id, start_msg_id=None, count=None):
+    """
+    Собирает список постов из rp:{chat_id} для массового отката сцены:
+    либо начиная с конкретного msg_id до конца, либо последние count постов.
+    """
+    key = f"rp:{chat_id}"
+    hist = get_memory(key)
+    if not hist:
+        return [], set(), []
+
+    selected_indices = []
+    if start_msg_id:
+        needle = f"[msg:{start_msg_id}]"
+        start_idx = None
+        for idx, item in enumerate(hist):
+            if needle in str(item):
+                start_idx = idx
+                break
+        if start_idx is None:
+            return [], set(), []
+        # Ограничиваем 20 постами за раз, чтобы случайно не снести всю историю за неделю
+        selected_indices = list(range(start_idx, min(len(hist), start_idx + 20)))
+    elif count and count > 0:
+        n = min(15, int(count))
+        non_summary = [i for i, item in enumerate(hist) if not str(item).startswith("Хроника предыдущих")]
+        selected_indices = non_summary[-n:]
+
+    if not selected_indices:
+        return [], set(), []
+
+    msg_ids = []
+    involved_tg_ids = set()
+    char_names = []
+    for idx in selected_indices:
+        s = str(hist[idx])
+        ids_found = re.findall(r'\[msg:(\d+)\]', s)
+        msg_ids.extend(ids_found)
+        m_hdr = re.search(r'\[[^\]]+?\|\s*([^\]]+)\]:', s)
+        if m_hdr:
+            cname = m_hdr.group(1).strip()
+            if cname and cname not in char_names:
+                char_names.append(cname)
+            tg_own = _resolve_char_owner_tg(chat_id, cname)
+            if tg_own:
+                involved_tg_ids.add(tg_own)
+
+    return selected_indices, involved_tg_ids, char_names, msg_ids
+
+
+def execute_scene_rollback(chat_id, indices_or_msg_ids, by_msg_ids=True, active_duels_dict=None):
+    key = f"rp:{chat_id}"
+    hist = get_memory(key)
+    removed_cnt = 0
+    removed_snippets = []
+
+    if by_msg_ids:
+        id_set = {str(x) for x in indices_or_msg_ids}
+        new_hist = []
+        for item in hist:
+            s = str(item)
+            item_ids = set(re.findall(r'\[msg:(\d+)\]', s))
+            if item_ids & id_set:
+                removed_cnt += 1
+                m_body = re.split(r'\]:\s*', s, maxsplit=1)
+                if len(m_body) > 1:
+                    removed_snippets.append(m_body[1][:55])
+                continue
+            new_hist.append(item)
+    else:
+        idx_set = set(indices_or_msg_ids)
+        new_hist = []
+        for i, item in enumerate(hist):
+            if i in idx_set:
+                removed_cnt += 1
+                s = str(item)
+                m_body = re.split(r'\]:\s*', s, maxsplit=1)
+                if len(m_body) > 1:
+                    removed_snippets.append(m_body[1][:55])
+                continue
+            new_hist.append(item)
+
+    if removed_cnt > 0:
+        USER_MEMORY[key] = new_hist
+        save_memory(key)
+        SCENE_SUMMARY_CACHE.pop(int(chat_id), None)
+
+    if active_duels_dict and removed_snippets:
+        for d_data in active_duels_dict.values():
+            posts = d_data.get("posts", [])
+            d_data["posts"] = [p for p in posts if not any(sn and sn in str(p) for sn in removed_snippets)]
+
+    return removed_cnt
 
 
 def execute_rp_rollback(chat_id, target_msg_id, target_text_fallback="", active_duels_dict=None):
