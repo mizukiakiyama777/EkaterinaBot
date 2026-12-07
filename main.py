@@ -112,6 +112,8 @@ from lore_system import (
     get_or_create_char_lore_entry,
     process_wounds_healing,
     assess_and_add_wound,
+    get_katya_ic_opinion_text,
+    get_katya_relationship_gossip,
     initialize_character_lore_from_sheet,
     compute_char_metrics,
     get_katya_character_opinion_text,
@@ -196,12 +198,9 @@ async def send_long_html(message, text_html, reply_markup=None):
                 print("Ошибка отправки чанка HTML:", e)
 
 
-def get_chat_lock(chat_id):
-    lock = _CHAT_LOCKS.get(chat_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _CHAT_LOCKS[chat_id] = lock
-    return lock
+@asynccontextmanager
+async def get_chat_lock(chat_id):
+    yield
 
 
 # ==========================
@@ -4528,7 +4527,29 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
             return
 
-        if sub == "opinion":
+        # 1. Ролевое мнение при дворе (IC) + прозвище
+        if sub == "op_ic":
+            lid = parts[2]
+            t_uid, _, ch_obj = find_char_by_lore_id(lore_chat_id, lid)
+            if not ch_obj:
+                await query.edit_message_text("// Персонаж не найден.")
+                return
+            await query.answer("Изучаю летописи двора...")
+            op_txt, nick, stand = await get_katya_ic_opinion_text(lore_chat_id, t_uid, ch_obj)
+            nick_part = f"\n🏷️ <b>Светское прозвище:</b> {html.escape(nick)}" if nick else ""
+            full_msg = (
+                f"🎭 <b>ВЗГЛЯД ИМПЕРАТРИЦЫ ПРИ ДВОРЕ (РОЛЕВАЯ)</b>\n"
+                f"👤 <b>Персонаж:</b> {html.escape(ch_obj.get('name'))}{nick_part}\n"
+                f"🏛️ <b>Положение:</b> <i>{html.escape(stand)}</i>\n\n"
+                f"<blockquote expandable>{op_txt}</blockquote>\n\n"
+                f"💡 <i>Это мнение сформировано строго по ролевым поступкам, дуэлям и балам персонажа.</i>"
+            )
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к лору", callback_data=f"lore:cview:{lid}:history:0:{clicker_user_id}")]])
+            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
+            return
+
+        # 2. Личное отношение за кулисами (OOC / во флуде)
+        if sub in ("op_ooc", "opinion"):
             lid = parts[2]
             t_uid, _, ch_obj = find_char_by_lore_id(lore_chat_id, lid)
             if not ch_obj:
@@ -4536,12 +4557,33 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             t_tg = int(t_uid.split(":")[1]) if ":" in str(t_uid) else None
             ensure_katya_relationship(ch_obj, t_tg)
-            op_txt = await get_katya_character_opinion_text(ch_obj, tg_user_id=t_tg)
-            save_character_object(t_uid, ch_obj)
-            rel_block = format_katya_relationship_block(ch_obj, include_char_header=False, tg_user_id=t_tg)
-            full_msg = f"👑 <b>МНЕНИЕ КАТИ О ПЕРСОНАЖЕ: {html.escape(ch_obj.get('name', ''))}</b>\n\n<blockquote expandable>{op_txt}</blockquote>\n\n{rel_block}"
+            rel_block = format_katya_relationship_block(ch_obj, include_char_header=True, tg_user_id=t_tg)
+            full_msg = (
+                f"💬 <b>ЛИЧНОЕ ОТНОШЕНИЕ ЗА КАДРОМ (ВО ФЛУДЕ)</b>\n\n"
+                f"{rel_block}\n\n"
+                f"💡 <i>Это отношение меняется во время ваших живых бесед с Катей в чате и в ЛС.</i>"
+            )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к лору", callback_data=f"lore:cview:{lid}:history:0:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
+            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
+            return
+
+        # 3. Сплетни и вердикт об отношениях между двумя игроками
+        if sub == "op_rel":
+            lid1, lid2 = parts[2], parts[3]
+            await query.answer("Екатерина припоминает слухи...")
+            gossip_txt = await get_katya_relationship_gossip(lore_chat_id, lid1, lid2)
+            _, _, c1 = find_char_by_lore_id(lore_chat_id, lid1)
+            _, _, c2 = find_char_by_lore_id(lore_chat_id, lid2)
+            n1 = html.escape(c1.get("name", "Герой 1") if c1 else "Герой 1")
+            n2 = html.escape(c2.get("name", "Герой 2") if c2 else "Герой 2")
+
+            full_msg = (
+                f"👑 <b>СВЕТСКИЙ ВЕРДИКТ ЕКАТЕРИНЫ II ОБ ЭТОЙ СВЯЗИ</b>\n"
+                f"<b>{n1}</b> ↔ <b>{n2}</b>\n\n"
+                f"<blockquote expandable>{gossip_txt}</blockquote>"
+            )
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к отношениям", callback_data=f"lore:crel:{lid1}:{lid2}:{clicker_user_id}")]])
+            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
             return
 
         if sub == "csheet":

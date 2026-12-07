@@ -35,7 +35,7 @@ from ai_helpers import generate_gemini_text_safe, parse_json_from_gemini
 RP_MEMORY_LIMIT = 35       # Порог сжатия ролки
 RP_KEEP_RECENT = 10        # Сколько свежих РП-постов оставлять
 FLOOD_MEMORY_LIMIT = 60    # Порог сжатия флуда
-FLOOD_KEEP_RECENT = 25     # Сколько свежих сообщений флуда оставлять (больше, чем ролки)
+FLOOD_KEEP_RECENT = 25     # Сколько свежих сообщений флуда оставлять
 
 DUEL_CONFIRM_TIMEOUT_SEC = 3600  # 1 час тишины до авто-отмены неактивного вызова
 
@@ -134,10 +134,7 @@ def save_world_lore(chat_id, data):
 
 
 async def ensure_canon_initialized(chat_id, raw_lore_txt):
-    """
-    Берёт ваш файл lore.txt и один раз красиво структурирует его в раздел 'canon'
-    через MODEL_SMART (со страховкой на MODEL_LITE), ничего не выдумывая.
-    """
+    """Структурирует канон из lore.txt один раз в раздел 'canon'."""
     wl = load_world_lore(chat_id)
     if wl.get("canon_initialized") and wl.get("canon"):
         return wl
@@ -155,8 +152,8 @@ async def ensure_canon_initialized(chat_id, raw_lore_txt):
 
 Твоя задача — красиво визуально оформить и разбить этот текст на 3–6 логичных, понятных разделов на русском языке для игроков.
 СТРОГИЕ ПРАВИЛА:
-1. НИЧЕГО НЕ ВЫДУМЫВАЙ от себя! Сохрани все факты, названия и правила из исходного текста, только сделай подачу красивой, структурированной и атмосферной.
-2. Можно использовать аккуратные списки (•) и <b>жирные акценты</b> (без тегов <p>, <br>, <h1>, <div>).
+1. НИЧЕГО НЕ ВЫДУМЫВАЙ от себя! Сохрани все факты, названия и правила из исходного текста.
+2. Можно использовать аккуратные списки (•) и <b>жирные акценты</b>.
 3. Верни СТРОГО JSON-массив объектов:
 [
   {{"title": "Название раздела", "text": "Красивый оформленный текст раздела"}}
@@ -175,7 +172,6 @@ async def ensure_canon_initialized(chat_id, raw_lore_txt):
                     "text": str(item.get("text")).strip()
                 })
 
-    # Фолбэк, если парсинг не удался — аккуратно режем сам lore.txt по абзацам
     if not entries:
         chunks = [c.strip() for c in raw_lore_txt.split("\n\n") if c.strip()]
         buf = ""
@@ -207,16 +203,17 @@ def add_world_lore_entry(chat_id, section, text_val, date_str=None, title=None):
     }
     if section == "canon":
         entry["title"] = (title or f"Дополнение от {entry['date']}").strip()
-    # Избегаем точных дубликатов подряд
+
     existing = wl[section]
     if existing and existing[-1].get("text", "").strip().lower() == entry["text"].lower():
         return wl
     existing.append(entry)
-    # Ограничиваем слишком длинные архивы новостей/хроники без потери последних
+
     if section == "rumors" and len(existing) > 40:
         wl[section] = existing[-40:]
     elif section == "chronicle" and len(existing) > 60:
         wl[section] = existing[-60:]
+
     save_world_lore(chat_id, wl)
     return wl
 
@@ -266,7 +263,7 @@ def save_char_lore_db(chat_id, db):
 
 
 def ensure_char_lore_id(user_id, char_obj):
-    """Гарантирует постоянный lore_id у анкеты персонажа (сохраняется даже при переносе)."""
+    """Гарантирует постоянный lore_id у анкеты персонажа."""
     if not char_obj:
         return None
     if char_obj.get("lore_id"):
@@ -291,11 +288,14 @@ def _default_character_lore_entry(char_obj, owner_uid):
         "lore_id": char_obj.get("lore_id"),
         "owner_uid": owner_uid,
         "name": char_obj.get("name", "Безымянный"),
-        "history": "",          # Общая история (биография, чин/состояние, привычки)
-        "childhood": "",        # Детство
-        "wounds": [],           # Активные раны/болезни [{"id", "title", "severity", "chronic", "created_at", "heal_at", "notes"}]
-        "health_archive": [],   # Архив перенесённых болезней и заживших ран
-        "duels_lore": "",       # Летопись дуэлей
+        "court_nickname": "",       # Светское прозвище (только для Кати и игроков! НПС НЕ знают)
+        "court_standing": "Светский нейтралитет",  # Положение: Фавор / Нейтралитет / Немилость / Опала
+        "court_opinion_cache": None, # Кэш ролевого мнения при дворе
+        "history": "",
+        "childhood": "",
+        "wounds": [],
+        "health_archive": [],
+        "duels_lore": "",
         "reputation": {
             "appearance": "",
             "family": "",
@@ -303,7 +303,7 @@ def _default_character_lore_entry(char_obj, owner_uid):
             "behavior": "",
             "summary": "",
         },
-        "wealth_label": "",     # Достаток и влияние (кэш)
+        "wealth_label": "",
         "initialized": False,
     }
 
@@ -340,7 +340,7 @@ def get_or_create_char_lore_entry(chat_id, user_id, char_obj):
 
 
 def process_wounds_healing(chat_id, user_id, char_obj):
-    """Автоматически заживляет раны, чей срок вышел, и переносит их в историю болезней."""
+    """Автоматически заживляет раны, чей срок вышел."""
     entry = get_or_create_char_lore_entry(chat_id, user_id, char_obj)
     wounds = entry.get("wounds", [])
     if not wounds:
@@ -359,7 +359,6 @@ def process_wounds_healing(chat_id, user_id, char_obj):
             entry.setdefault("health_archive", []).append(
                 f"[{_today_tag()}] Зажило: {w.get('title', 'Ранение')} ({w.get('severity', 'травма')})"
             )
-            # Снимаем совпадающий временный статус из анкеты
             temp_list = char_obj.get("changes", {}).get("temporary", [])
             if w.get("title") in temp_list:
                 temp_list.remove(w["title"])
@@ -384,10 +383,7 @@ def process_wounds_healing(chat_id, user_id, char_obj):
 
 
 async def assess_and_add_wound(chat_id, user_id, char_obj, wound_text, context_note=""):
-    """
-    Катя сама (на MODEL_LITE) оценивает тяжесть ранения/болезни, средний срок заживления
-    и добавляет новую травму или обновляет существующую при осложнении.
-    """
+    """Оценивает тяжесть травмы и рассчитывает средний срок заживления."""
     entry, _ = process_wounds_healing(chat_id, user_id, char_obj)
     existing_wounds = entry.get("wounds", [])
     existing_json = json.dumps(
@@ -398,21 +394,18 @@ async def assess_and_add_wound(chat_id, user_id, char_obj, wound_text, context_n
     prompt = f"""
 Ты — опытный петербургский лейб-медик 1838 года при дворе Екатерины II.
 Персонаж: {char_obj.get('name')}
-Новое событие/сообщение о здоровье или ране: "{wound_text}"
+Новое событие о здоровье или ране: "{wound_text}"
 Контекст: "{context_note}"
-Текущие активные раны/болезни: {existing_json}
+Текущие раны: {existing_json}
 
 ЗАДАЧА:
-1. Определи:
-   - action = "add" (новая рана или болезнь),
-   - action = "update" (осложнение/ухудшение/продление КОНКРЕТНОЙ существующей раны — укажи её target_id),
-   - action = "heal" (вылечили конкретную рану — укажи target_id).
-2. Оцени тяжесть ("лёгкая", "средняя", "тяжёлая", "хроническая") и реалистичный средний срок заживления в днях (`days`):
-   - царапина/синяк/лёгкий порез -> 1–2 дня
-   - пулевое касательное/вывих/простуда -> 3–4 дня
+1. Определи action = "add" | "update" | "heal".
+2. Оцени тяжесть ("лёгкая", "средняя", "тяжёлая", "хроническая") и средний срок в днях (`days`):
+   - царапина/синяк -> 1–2 дня
+   - пулевое касательное/вывих -> 3–4 дня
    - глубокая рана/перелом/лихорадка -> 5–7 дней
-   - врождённое/хроническое/неизлечимое -> chronic: true, days: 0
-3. Сформулируй красивое краткое название по-русски (`title`) и пояснение (`notes`, 1 фраза, ничего не додумывая сверх фактов).
+   - врождённое/хроническое -> chronic: true, days: 0
+3. Сформулируй краткое название (`title`) и пояснение (`notes`, 1 фраза).
 
 Ответь СТРОГО JSON:
 {{
@@ -422,7 +415,7 @@ async def assess_and_add_wound(chat_id, user_id, char_obj, wound_text, context_n
   "severity": "средняя",
   "chronic": false,
   "days": 4,
-  "notes": "Получена на дуэли, требуется покой и перевязки."
+  "notes": "Получена на дуэли, требуется покой."
 }}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
@@ -493,10 +486,7 @@ async def assess_and_add_wound(chat_id, user_id, char_obj, wound_text, context_n
 
 
 async def initialize_character_lore_from_sheet(chat_id, user_id, char_obj, businesses_list=None):
-    """
-    При первом открытии карточки лора красиво структурирует данные ИЗ АНКЕТЫ на русском (MODEL_LITE),
-    не выдумывая того, чего в анкете нет.
-    """
+    """Инициализирует базовый лор персонажа из его анкеты при первом открытии."""
     entry = get_or_create_char_lore_entry(chat_id, user_id, char_obj)
     if entry.get("initialized"):
         return entry
@@ -529,22 +519,19 @@ async def initialize_character_lore_from_sheet(chat_id, user_id, char_obj, busin
 
 СТРОГИЕ ПРАВИЛА:
 1. НИЧЕГО НЕ ПРИДУМЫВАЙ ОТ СЕБЯ! Опирайся только на факты из анкеты.
-2. Если в анкете нет данных о детстве — в поле "childhood" напиши честно: "О детстве персонажа пока ничего не известно."
-3. В "history" включи общую биографию, положение/чин/занятие, привычки и повадки (если указаны в анкете).
-4. В "reputation" опиши, какое впечатление персонаж производит в свете по внешности, семье, статусу и поведению (если о чём-то нет сведений — честно укажи).
-5. В "wealth_label" оцени достаток и влияние короткой фразой из 2–4 слов (например: "Знатный и обеспеченный", "Скромный достаток", "Уточняется").
-6. В "health_notes" перенеси аллергии/фобии/хронические недуги из анкеты, если они указаны (иначе "").
+2. Если данных о детстве нет — напиши "О детстве персонажа пока ничего не известно."
+3. В "wealth_label" укажи краткую оценку достатка (2-4 слова).
 
 Ответь СТРОГО чистым JSON:
 {{
-  "history": "текст общей истории (2-5 предложений)",
-  "childhood": "текст о детстве или 'О детстве персонажа пока ничего не известно.'",
-  "health_notes": "кратко про аллергии/недуги из анкеты или ''",
+  "history": "текст общей истории",
+  "childhood": "текст о детстве",
+  "health_notes": "кратко про аллергии/недуги или ''",
   "rep_appearance": "что думают о внешности",
   "rep_family": "что думают о семье",
-  "rep_status": "что думают о статусе/чине",
-  "rep_behavior": "что думают о поведении и характере",
-  "wealth_label": "короткая оценка достатка и влияния"
+  "rep_status": "что думают о статусе",
+  "rep_behavior": "что думают о характере",
+  "wealth_label": "оценка достатка"
 }}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
@@ -582,15 +569,14 @@ async def initialize_character_lore_from_sheet(chat_id, user_id, char_obj, busin
 
 
 def _find_char_in_chat(chat_id, name_query):
-    """Ищет персонажей в чате по имени/части имени. Возвращает список (uid, char_obj)."""
+    """Ищет персонажей в чате по имени."""
     all_db = load_characters()
     prefix = f"{chat_id}:"
     q = name_query.lower().strip("«»\"'.,!? ")
     if not q:
         return []
 
-    exact = []
-    partial = []
+    exact, partial = [], []
     for uid, chars in all_db.items():
         if uid.endswith("_active") or not uid.startswith(prefix) or not chars:
             continue
@@ -610,8 +596,7 @@ def _find_char_in_chat(chat_id, name_query):
 
 
 def compute_char_metrics(chat_id, user_id, char_obj, entry, businesses_list=None):
-    """Вычисляет 4 показателя в шапке Лора (без Фавора Императрицы)."""
-    # 1. Светская репутация
+    """Вычисляет показатели светской славы, дуэлей, здоровья и богатства."""
     rumors_cnt = len(char_obj.get("changes", {}).get("rumors", []))
     rep_sum = entry.get("reputation", {}).get("summary", "").strip()
     if rep_sum:
@@ -623,7 +608,6 @@ def compute_char_metrics(chat_id, user_id, char_obj, entry, businesses_list=None
     else:
         rep_metric = "Спокойная репутация"
 
-    # 2. Дуэльная слава
     stats = char_obj.get("stats", {})
     won = stats.get("duels_won", 0)
     lost = stats.get("duels_lost", 0)
@@ -635,7 +619,6 @@ def compute_char_metrics(chat_id, user_id, char_obj, entry, businesses_list=None
     else:
         duel_metric = f"{won} побед / {lost} поражений"
 
-    # 3. Физическое состояние
     wounds = entry.get("wounds", [])
     if not wounds:
         health_metric = "Здоров(а)"
@@ -650,7 +633,6 @@ def compute_char_metrics(chat_id, user_id, char_obj, entry, businesses_list=None
         else:
             health_metric = f"Лёгкая травма ({len(wounds)})"
 
-    # 4. Достаток и влияние
     biz_cnt = 0
     if businesses_list:
         cname = char_obj.get("name", "")
@@ -665,15 +647,11 @@ def compute_char_metrics(chat_id, user_id, char_obj, entry, businesses_list=None
 
 
 # ==========================
-# Мнение Кати о ролевом персонаже (живая отсебятина + советы)
+# Мнения Каты: РОЛЕВОЕ (IC) и ЗА КУЛИСАМИ (OOC) + ПРОЗВИЩА
 # ==========================
 
 async def get_katya_character_opinion_text(char_obj, tg_user_id=None, force_refresh=False):
-    """
-    Возвращает живое, характерное мнение Кати о ролевом персонаже:
-    короткая оценка («Фе, какой мерзкий тип...» / «Милая дама»), что нравилось,
-    что не нравилось и иногда совет, как ей понравиться. Кэшируется.
-    """
+    """Личное мнение Екатерины II о собеседнике ЗА КУЛИСАМИ (во флуде/OOC)."""
     rel = char_obj.get("katya_relationship", {})
     aff = rel.get("affection", 0)
     resp = rel.get("respect", 0)
@@ -687,30 +665,26 @@ async def get_katya_character_opinion_text(char_obj, tg_user_id=None, force_refr
 
     prompt = f"""
 Ты — императрица Екатерина II (Петербург 1838 года).
-Оцени ролевого персонажа от первого лица — живым, ярким, чуть язвительным или благосклонным языком (как личная заметка о герое).
-
-Персонаж: {char_obj.get('name', 'Безымянный')} ({char_obj.get('title', '—')}, {char_obj.get('estate', '—')})
-Характер из анкеты: {char_obj.get('personality', '—')}
-Шкалы отношения к нему: Симпатия {aff}, Уважение {resp}, Доверие {tr}, Обида {gr}
+Оцени собеседника в личном диалоге ЗА КУЛИСАМИ (во флуде / OOC) — живым, царским языком с лёгкой иронией.
+Собеседник: {char_obj.get('name', 'Безымянный')}
+Шкалы отношений: Симпатия {aff}, Уважение {resp}, Доверие {tr}, Обида {gr}
 Подмеченные черты: {', '.join(rel.get('traits', [])) or 'пока присматриваюсь'}
 Впечатление: {rel.get('impression', '')}
-Памятные эпизоды: {'; '.join(rel.get('memories', [])[-4:]) or 'особых эпизодов ещё не было'}
 
-НАПИШИ КОРОТКО (4-6 строк) ПО СТРУКТУРЕ:
-1. Короткая живая оценка с ходу (например: «Фе, какой несносный тип…», «Прелестная и остроумная особа!», «Любопытный, но себе на уме господин…»).
-2. <b>Что понравилось:</b> (1 фраза).
-3. <b>Что не нравится / раздражает:</b> (1 фраза, честно и с царской иронией).
-4. <b>Совет от Императрицы:</b> (1 короткий совет, как этому герою завоевать или удержать твоё расположение).
-
-Пиши на русском, можно с лёгкой отсебятиной в образе Екатерины II. Без markdown-звёздочек **, используй только HTML-теги <b> и <i>.
+НАПИШИ КОРОТКО (4-6 строк):
+1. Живая оценка собеседника с ходу.
+2. <b>Что понравилось в общении:</b> (1 фраза).
+3. <b>Что раздражает:</b> (1 фраза).
+4. <b>Совет от Императрицы:</b> (как заслужить благосклонность в беседах).
+Без markdown-звёздочек **, используй HTML <b> и <i>.
 """
     ans, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     if err or not ans:
         ans = (
             f"<i>«Присматриваюсь я к вам, душа моя…»</i>\n\n"
-            f"<b>Что понравилось:</b> Пока не было случая в полной мере оценить ваши таланты.\n"
-            f"<b>Что не нравится:</b> Излишняя скрытность при дворе.\n"
-            f"<b>Совет от Императрицы:</b> Заглядывайте ко мне на беседу почаще и проявляйте блеск ума!"
+            f"<b>Что понравилось:</b> Приятная вежливость в разговоре.\n"
+            f"<b>Что раздражает:</b> Недосказанность.\n"
+            f"<b>Совет от Императрицы:</b> Заглядывайте ко мне в гости чаще и будьте искренни!"
         )
     ans = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', ans).strip()
     rel["katya_opinion_cache"] = {"sig": sig, "text": ans}
@@ -718,8 +692,107 @@ async def get_katya_character_opinion_text(char_obj, tg_user_id=None, force_refr
     return ans
 
 
+async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh=False):
+    """
+    Генерирует и кэширует РОЛЕВОЕ мнение Екатерины II при дворе (IC) + СВЕТСКОЕ ПРОЗВИЩЕ.
+    (Прозвище знают ТОЛЬКО Катя и игроки, НПС о нём ничего не знают!).
+    """
+    entry = get_or_create_char_lore_entry(chat_id, target_uid, char_obj)
+    cached = entry.get("court_opinion_cache")
+    if not force_refresh and isinstance(cached, dict) and cached.get("text"):
+        return cached["text"], entry.get("court_nickname", ""), entry.get("court_standing", "Светский нейтралитет")
+
+    history_snip = entry.get("history", "")[:350]
+    duels_snip = entry.get("duels_lore", "")[:200]
+    rep_snip = entry.get("reputation", {}).get("behavior", "")[:200]
+    wounds_cnt = len(entry.get("wounds", []))
+
+    prompt = f"""
+Ты — императрица Екатерина II (Санкт-Петербург 1838 года).
+Оцени дворянина/горожанина СТРОГО В РАМКАХ РОЛЕВОЙ ИГРЫ И ЕГО ДЕЛ ПРИ ДВОРЕ (IC). Никакого флуда и ООС!
+Персонаж: {char_obj.get('name')} ({char_obj.get('title', '—')}, {char_obj.get('estate', '—')})
+Характер из анкеты: {char_obj.get('personality', '—')}
+Деяния, история и повадки: {history_snip or 'Служит отечеству'}
+Дуэли и поединки: {duels_snip or 'Особых поединков нет'}
+Поведение в свете: {rep_snip or 'Держится по уставу'}
+Ранений/шрамов: {wounds_cnt}
+
+ТВОЯ ЗАДАЧА:
+1. Придумай или обнови меткое светское прозвище в кавычках (2-4 слова, например «Гроза дуэлей с Мойки», «Муза столичных балов», «Холодный лис»). НПС его не знают — это секретный светский эпитет между тобой и игроками!
+2. Определи статус при дворе: "Особый фавор" | "Светский нейтралитет" | "Холодная немилость" | "Царская опала".
+3. Напиши вердикт от лица Екатерины II (живой царский стиль, с лёгкой иронией):
+- 👑 <b>Мнение Государыни:</b> (2-3 предложения о ролевых делах героя)
+- 🍷 <b>Что ценит Двор:</b> (1 фраза)
+- ⚡ <b>Чем рискует при дворе:</b> (1 фраза)
+
+Ответь СТРОГО чистым JSON:
+{{
+  "nickname": "«...»",
+  "standing": "Светский нейтралитет",
+  "opinion_html": "текст вердикта с тегами <b> и <i>"
+}}
+"""
+    raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
+    data = parse_json_from_gemini(raw) if raw and not err else None
+
+    if isinstance(data, dict):
+        nick = str(data.get("nickname") or entry.get("court_nickname") or "").strip()
+        stand = str(data.get("standing") or "Светский нейтралитет").strip()
+        op_text = str(data.get("opinion_html") or "Государыня внимательно следит за деяниями сего дворянина при дворе.").strip()
+    else:
+        nick = entry.get("court_nickname") or "«Придворная загадка»"
+        stand = "Светский нейтралитет"
+        op_text = "<b>Мнение Государыни:</b> Присматриваюсь к вашим поступкам при дворе, душа моя."
+
+    entry["court_nickname"] = nick
+    entry["court_standing"] = stand
+    entry["court_opinion_cache"] = {"text": op_text}
+    db_lore = load_char_lore_db(chat_id)
+    db_lore["characters"][entry["lore_id"]] = entry
+    save_char_lore_db(chat_id, db_lore)
+
+    return op_text, nick, stand
+
+
+async def get_katya_relationship_gossip(chat_id, lid1, lid2):
+    """Катя сплетничает и выдаёт царский вердикт об отношениях двух конкретных персонажей."""
+    db_lore = load_char_lore_db(chat_id)
+    pk = _pair_key(lid1, lid2)
+    rdata = db_lore.get("relations", {}).get(pk, {})
+
+    _, _, ch1 = find_char_by_lore_id(chat_id, lid1)
+    _, _, ch2 = find_char_by_lore_id(chat_id, lid2)
+    n1 = ch1.get("name", "Персонаж 1") if ch1 else "Персонаж 1"
+    n2 = ch2.get("name", "Персонаж 2") if ch2 else "Персонаж 2"
+
+    events_str = "\n".join(rdata.get("events", [])[-6:]) or "Недавно замечены вместе."
+    summary_str = rdata.get("summary", "Связь между ними формируется.")
+    rel_type = rdata.get("type", "Знакомство")
+
+    prompt = f"""
+Ты — императрица Екатерина II (Петербург 1838 года).
+К тебе дошли светские вести об отношениях двух персонажей: {n1} и {n2}.
+Характер связи: {rel_type}
+Суть их отношений: {summary_str}
+События между ними:
+{events_str}
+
+ТВОЯ ЗАДАЧА:
+Выдай живой, язвительный, наблюдательный сплетнический комментарий от Екатерины II:
+- Как они смотрятся вместе?
+- Кто кем вертит или кто кого погубит?
+- Одобряет ли корона этот союз/дружбу/вражду или это сулит скандал?
+Начни с живого вздоха или жеста («// *Обмахивается веером*...»). Используй теги <b> и <i>. До 5–7 предложений.
+"""
+    ans, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
+    if err or not ans:
+        return f"// *Поправляет перстень* О связи {n1} и {n2} в свете шепчутся разное, но корона пока воздержится от скоропалительных суждений."
+
+    return re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', ans).strip()
+
+
 # ==========================
-# Классификация: Ролка vs Флуд (смайлики НЕ отправляют в флуд!)
+# Классификация: Ролка vs Флуд
 # ==========================
 
 _FLOOD_SLANG_WORDS = {
@@ -731,35 +804,23 @@ _FLOOD_SLANG_WORDS = {
 
 
 def classify_and_split_group_message(text, valid_commands):
-    """
-    Возвращает кортеж: (msg_kind, rp_text, flood_text)
-    msg_kind: "command" | "flood" | "rp" | "mixed"
-    - Смайлики в РП-посте НЕ делают его флудом.
-    - Одиночный слеш `/` (не команда бота) считается флудом (ошибкой набора `//`).
-    - Офтопный хвост/начало (`// ...` или `(( ... ))`) отрезается в flood_text, а сам пост идёт в rp_text.
-    """
     raw = (text or "").strip()
     if not raw:
         return "flood", "", ""
 
     low = raw.lower()
 
-    # 1. Настоящие команды бота (не пишем их в историю диалогов)
     if any(low.startswith(cmd) for cmd in valid_commands) or low.startswith("/start"):
         return "command", "", ""
 
-    # 2. Одиночный слеш, но не команда (например: "/ ой, забыл вторую палку" или "/привет")
     if low.startswith("/") and not low.startswith("//"):
         return "flood", "", raw
 
-    # 3. Явные маркеры оффтопа/флуда в начале
     if low.startswith(("//", "((", "))", "!", "*офф*", "[офф]", "(офф", "офф:", "оффтоп")):
         return "flood", "", raw
 
-    # 4. Проверка смешанного поста (РП + приписка `// ...` или `(( ... ))` в конце/начале строки)
     lines = raw.split("\n")
-    rp_lines = []
-    flood_lines = []
+    rp_lines, flood_lines = [], []
     for ln in lines:
         ln_s = ln.strip()
         ln_low = ln_s.lower()
@@ -768,7 +829,6 @@ def classify_and_split_group_message(text, valid_commands):
         else:
             rp_lines.append(ln)
 
-    # Проверяем инлайн-хвост `(( ... ))` в самом конце поста
     if not flood_lines:
         m_tail = re.search(r'(?:\s+|^)(\(\([^)]+\)\)|//[^\n]+)\s*$', raw)
         if m_tail and len(raw[:m_tail.start()].strip()) >= 35:
@@ -783,7 +843,6 @@ def classify_and_split_group_message(text, valid_commands):
             return "mixed", rp_body, off_body
         return "flood", "", raw
 
-    # 5. Признаки ролевого поста (звёздочки действий, тире диалога, литературная длина)
     has_actions = bool(re.search(r'\*{1,2}[^*\n]{2,}\*{1,2}', raw)) and not low.startswith("*офф*")
     has_dash_speech = bool(re.search(r'(?m)^\s*[—–-]\s+\S+', raw))
     has_links = ("http://" in low or "https://" in low or "t.me/" in low)
@@ -797,7 +856,6 @@ def classify_and_split_group_message(text, valid_commands):
             return "flood", "", raw
         return "rp", raw, ""
 
-    # Без звёздочек и тире:
     if has_slang and len(raw) < 150:
         return "flood", "", raw
 
@@ -808,11 +866,6 @@ def classify_and_split_group_message(text, valid_commands):
 
 
 def detect_rp_character_for_user(user_id, rp_text):
-    """
-    Определяет, за кого из своих персонажей игрок написал РП-пост:
-    - проверяет имена/фамилии всех его персонажей в посте;
-    - если ни одно не совпало или персонажей нет — возвращает (active_or_None, matched_explicitly: bool).
-    """
     chars = get_characters(user_id)
     if not chars:
         return None, False
@@ -835,7 +888,6 @@ def detect_rp_character_for_user(user_id, rp_text):
     if len(matched) == 1:
         return matched[0], True
     if len(matched) > 1:
-        # Берём первого упомянутого, но помечаем, что он явно в посте
         return matched[0], True
 
     db = load_characters()
@@ -845,12 +897,7 @@ def detect_rp_character_for_user(user_id, rp_text):
     return chars[act_idx], False
 
 
-# ==========================
-# Проверка несовпадения анкеты и РП-поста (MODEL_LITE)
-# ==========================
-
 def record_unmatched_rp_post(user_id, rp_text, tg_name):
-    """Сохраняет последний РП-пост игрока для проверки при диалоге или создании анкеты."""
     lst = RECENT_UNMATCHED_RP.setdefault(user_id, [])
     lst.append({"text": rp_text[:500], "ts": time.time(), "tg_name": tg_name})
     if len(lst) > 3:
@@ -858,10 +905,6 @@ def record_unmatched_rp_post(user_id, rp_text, tg_name):
 
 
 async def check_rp_identity_mismatch(user_id, char_obj, force_after_creation=False):
-    """
-    Сравнивает недавние РП-посты игрока с его анкетой (имя/пол).
-    Возвращает уточняющую реплику Кати (1 раз) или None.
-    """
     if not force_after_creation and user_id in MISMATCH_NOTIFIED:
         return None
 
@@ -880,21 +923,14 @@ async def check_rp_identity_mismatch(user_id, char_obj, force_after_creation=Fal
 
     prompt = f"""
 Проверь, соответствует ли ролевой пост игрока его анкете (имя и пол).
-Анкета:
-- Имя: {char_obj.get('name', '—')}
-- Пол: {char_obj.get('gender', '—')}
-
-Недавний РП-пост игрока:
+Анкета: Имя: {char_obj.get('name', '—')}, Пол: {char_obj.get('gender', '—')}
+Пост игрока:
 \"\"\"
 {rp_sample}
 \"\"\"
 
-ПРАВИЛА:
-1. Если в посте явно другой пол (например, игрок отыгрывает от мужского лица «он пошёл, поправил камзол», а в анкете женщина — или наоборот) ИЛИ явно указано другое имя персонажа (например, в посте роль «Николь», а в анкете «Фелиция») — верни mismatch=true и кратко укажи, кто/какой пол был в посте.
-2. Если имя совпадает, или имя не упоминалось и пол сходится (или непонятно) — верни mismatch=false.
-
-Ответь СТРОГО JSON:
-{{"mismatch": false, "rp_clue": ""}}
+Если в посте явно другой пол или другое имя — верни mismatch=true. Иначе false.
+Ответь СТРОГО JSON: {{"mismatch": false, "rp_clue": ""}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
@@ -912,7 +948,7 @@ async def check_rp_identity_mismatch(user_id, char_obj, force_after_creation=Fal
 
 
 # ==========================
-# Запись в память ролки/флуда и сжатие на MODEL_LITE
+# Запись и сжатие памяти
 # ==========================
 
 def append_group_rp_message(chat_id, char_name, rp_text, msg_id=None):
@@ -937,13 +973,12 @@ def append_group_flood_message(chat_id, speaker_label, flood_text, msg_id=None):
 
 
 async def compress_personal_memory(user_id, limit=50):
-    """Сжимает личную память игрока, НЕ удаляя последние 20 сообщений."""
     history = get_memory(user_id)
     if len(history) < limit:
         return
     old_messages = history[:-20]
     recent_tail = history[-20:]
-    prompt = "Сделай краткую, но точную долговременную память диалога с пользователем, сохранив важные факты и договорённости:\n" + "\n".join(str(m) for m in old_messages)
+    prompt = "Сделай краткую долговременную память диалога с пользователем, сохранив важные факты:\n" + "\n".join(str(m) for m in old_messages)
     text_res, err_msg = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     if not err_msg and text_res:
         USER_MEMORY[str(user_id)] = ["Долговременная память:\n" + text_res] + recent_tail
@@ -951,18 +986,13 @@ async def compress_personal_memory(user_id, limit=50):
 
 
 async def compress_flood_memory(chat_id):
-    """Сжимает память флуда группы (оставляя 25 последних сообщений)."""
     key = f"flood:{chat_id}"
     history = get_memory(key)
     if len(history) < FLOOD_MEMORY_LIMIT:
         return
     old_messages = history[:-FLOOD_KEEP_RECENT]
     recent_tail = history[-FLOOD_KEEP_RECENT:]
-    prompt = (
-        "Сделай краткую выжимку недавнего флуда и ООС-разговоров игроков в чате "
-        "(кто о чём договаривался с Екатериной или между собой). Сохрани имена, без воды:\n"
-        + "\n".join(str(m) for m in old_messages)
-    )
+    prompt = "Сделай краткую выжимку недавнего флуда игроков в чате без воды:\n" + "\n".join(str(m) for m in old_messages)
     text_res, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     if not err and text_res:
         USER_MEMORY[key] = ["Сводка недавнего флуда:\n" + text_res] + recent_tail
@@ -970,10 +1000,6 @@ async def compress_flood_memory(chat_id):
 
 
 async def compress_rp_and_extract_lore(chat_id):
-    """
-    Сжимает память ролевой (оставляя 10 последних постов) через MODEL_LITE
-    и попутно вытаскивает реальные факты в Общий Лор и Лор Персонажей (детство, болезни, отношения, репутация).
-    """
     key = f"rp:{chat_id}"
     history = get_memory(key)
     if len(history) < RP_MEMORY_LIMIT:
@@ -983,10 +1009,9 @@ async def compress_rp_and_extract_lore(chat_id):
     recent_tail = history[-RP_KEEP_RECENT:]
     posts_block = "\n".join(str(m) for m in old_messages)
 
-    # Список существующих персонажей чата для точной привязки фактов
     all_db = load_characters()
     prefix = f"{chat_id}:"
-    char_map = {}  # lower_name -> (uid, char_obj)
+    char_map = {}
     char_names = []
     for uid, chars in all_db.items():
         if uid.endswith("_active") or not uid.startswith(prefix) or not chars:
@@ -1000,24 +1025,20 @@ async def compress_rp_and_extract_lore(chat_id):
     prompt = f"""
 Ты — архивариус ролевой игры «Петербург 1838 года».
 Проанализируй блок старых ролевых постов и:
-1. Составь связную сюжетную выжимку `summary` (что произошло в этих постах).
-2. Вытащи ТОЛЬКО реальные, невыдуманные факты, если они были в постах:
-   - `world_chronicle`: 0–2 важных события для Хроники ролевой.
-   - `grand_event`: объект {{"category": "major"|"ball"|"scandal", "text": "..."}} ТОЛЬКО если случилось по-настоящему масштабное событие, бал или громкий скандал (иначе null).
-   - `char_updates`: массив фактов про конкретных персонажей из списка [{', '.join(char_names)}]:
-     {{"name": "Точное имя", "field": "history"|"childhood"|"wound"|"heal_wound"|"reputation", "text": "факт строго по постам"}}
-   - `relation_updates`: массив новых эпизодов между двумя персонажами из списка:
-     {{"char1": "Имя 1", "char2": "Имя 2", "type": "тип связи", "event": "что между ними произошло"}}
+1. Составь связную сюжетную выжимку `summary`.
+2. Вытащи реальные факты:
+   - `world_chronicle`: 0–2 события для Хроники ролевой.
+   - `grand_event`: {{"category": "major"|"ball"|"scandal", "text": "..."}} (или null).
+   - `char_updates`: массив {{"name": "Точное имя", "field": "history"|"childhood"|"wound"|"heal_wound"|"reputation", "text": "..."}} для персонажей [{', '.join(char_names)}].
+   - `relation_updates`: массив {{"char1": "...", "char2": "...", "type": "...", "event": "..."}}.
 
-НИЧЕГО НЕ ПРИДУМЫВАЙ! Если в постах ничего важного для лора/детства/болезней нет — оставляй массивы пустыми.
 Посты:
 \"\"\"
 {posts_block[:12000]}
 \"\"\"
-
 Ответь СТРОГО чистым JSON:
 {{
-  "summary": "краткая сюжетная хроника этих постов",
+  "summary": "...",
   "world_chronicle": [],
   "grand_event": null,
   "char_updates": [],
@@ -1027,13 +1048,11 @@ async def compress_rp_and_extract_lore(chat_id):
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
     if not isinstance(data, dict) or not data.get("summary"):
-        # Не удаляем посты, если ни один ключ не смог сжать
         return
 
     USER_MEMORY[key] = ["Хроника предыдущих сцен ролевой:\n" + str(data["summary"]).strip()] + recent_tail
     save_memory(key)
 
-    # Записываем факты в Общий Лор
     for wc in data.get("world_chronicle") or []:
         if isinstance(wc, str) and wc.strip():
             add_world_lore_entry(chat_id, "chronicle", wc.strip())
@@ -1044,7 +1063,6 @@ async def compress_rp_and_extract_lore(chat_id):
         sec = cat_map.get(str(ge.get("category", "major")).lower(), "grand_major")
         add_world_lore_entry(chat_id, sec, str(ge["text"]).strip())
 
-    # Записываем факты в Лор Персонажей
     db_lore = load_char_lore_db(chat_id)
     lore_changed = False
     for cu in data.get("char_updates") or []:
@@ -1087,7 +1105,6 @@ async def compress_rp_and_extract_lore(chat_id):
 
         db_lore["characters"][lid] = entry
 
-    # Записываем отношения между персонажами
     for ru in data.get("relation_updates") or []:
         if not isinstance(ru, dict):
             continue
@@ -1121,30 +1138,13 @@ async def compress_rp_and_extract_lore(chat_id):
 
     if lore_changed:
         save_char_lore_db(chat_id, db_lore)
-# ==========================
-# Ручное добавление и админ-правки Лора
-# ==========================
 
-def _resolve_char_by_name_or_active(chat_id, user_id, name_hint=""):
-    if name_hint:
-        found = _find_char_in_chat(chat_id, name_hint)
-        if found:
-            return found[0]
-    chars = get_characters(user_id)
-    if not chars:
-        return None, None
-    db = load_characters()
-    idx = db.get(user_id + "_active", 0)
-    if not isinstance(idx, int) or not (0 <= idx < len(chars)):
-        idx = 0
-    return user_id, chars[idx]
 
+# ==========================
+# Добавление и правка Лора
+# ==========================
 
 async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_flag, target_uid, target_char, section_hint, raw_fact):
-    """
-    Красиво (но ничего не выдумывая!) добавляет факт в лор персонажа или в отношения между двумя персонажами.
-    Возвращает (ok: bool, reply_text: str).
-    """
     if not target_char:
         return False, "// Не нашла такого персонажа в реестре, милая."
 
@@ -1158,9 +1158,7 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
     if not is_relation and not is_admin_flag and not is_owner_of_char:
         return False, "// Полноте, дополнять лор чужого персонажа дозволено только ему самому или администрации!"
 
-    # Если это добавление отношений между target_char и вторым персонажем
     if is_relation:
-        # Ищем второго персонажа в тексте raw_fact
         all_db = load_characters()
         prefix = f"{chat_id}:"
         second_uid, second_char = None, None
@@ -1198,10 +1196,10 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
 Красиво оформи на русском языке историю отношений между двумя персонажами (Петербург 1838 года), НИЧЕГО НЕ ВЫДУМЫВАЯ.
 Персонажи: {target_char.get('name')} и {second_char.get('name')}
 Текущее описание: {existing_rel.get('summary') or 'пока не описано'}
-Новый факт от игрока: "{raw_fact}"
+Новый факт: "{raw_fact}"
 
 Ответь СТРОГО JSON:
-{{"type": "краткий статус связи (например: Друзья / Тайная вражда / Любовь / Соперники)", "summary": "обновлённое связное описание без отсебятины", "event": "1 короткая строчка-событие"}}
+{{"type": "краткий статус связи", "summary": "обновлённое связное описание", "event": "1 строчка-событие"}}
 """
         raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_SMART, fallback_to_lite=True)
         data = parse_json_from_gemini(raw) if raw and not err else None
@@ -1222,7 +1220,6 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
         save_char_lore_db(chat_id, db_lore)
         return True, f"// 🤝 Записала в карточку отношений между <b>{html.escape(target_char.get('name'))}</b> и <b>{html.escape(second_char.get('name'))}</b>!"
 
-    # Разделы самого персонажа: болезни / детство / дуэли / репутация / общая история
     if any(w in sec for w in ["болез", "ран", "травм", "здоров", "недуг"]):
         _, w_title, w_sev, w_days, w_chr = await assess_and_add_wound(chat_id, target_uid, target_char, raw_fact)
         term_str = "хроническое" if w_chr else f"около {w_days} дн."
@@ -1251,17 +1248,16 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
         cur_val = entry.get("history", "")
 
     prompt = f"""
-Красиво перепиши и дополни раздел «{label_ru}» персонажа {target_char.get('name')} НА РУССКОМ ЯЗЫКЕ.
-СТРОГО: ничего не выдумывай и не искажай смысл, опирайся только на уже написанное и новый факт!
-Что уже было: "{cur_val}"
+Красиво дополни раздел «{label_ru}» персонажа {target_char.get('name')}. Ничего не выдумывай!
+Что было: "{cur_val}"
 Новый факт: "{raw_fact}"
 
 Ответь СТРОГО чистым JSON:
 """
     if target_field == "reputation":
-        prompt += '{"appearance": "...", "family": "...", "status": "...", "behavior": "...", "summary": "краткий статус в 3-5 словах"}'
+        prompt += '{"appearance": "...", "family": "...", "status": "...", "behavior": "...", "summary": "краткий статус"}'
     else:
-        prompt += '{"text": "объединённый красивый связный текст без выдумок"}'
+        prompt += '{"text": "объединённый красивый текст без выдумок"}'
 
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_SMART, fallback_to_lite=True)
     data = parse_json_from_gemini(raw) if raw and not err else None
@@ -1287,26 +1283,18 @@ async def apply_add_to_lore(chat_id, sender_user_id_str, sender_tg_id, is_admin_
 
 
 async def apply_admin_world_lore_edit(chat_id, instruction_text):
-    """Админ-правка общего лора: `Катя, измени в общем лоре ...` (на MODEL_LITE со страховкой)."""
     wl = load_world_lore(chat_id)
     snapshot = {
         k: [{"id": e["id"], "date": e.get("date", ""), "title": e.get("title", ""), "text": e["text"][:350]} for e in wl.get(k, [])[-15:]]
         for k in ("chronicle", "grand_major", "grand_balls", "grand_scandals", "rumors", "canon")
     }
     prompt = f"""
-Ты — помощница администрации. Администратор хочет обновить Общий Лор ролевой.
-Текущие записи (id + начало текста):
-{json.dumps(snapshot, ensure_ascii=False)}
-
-Указание администратора: "{instruction_text}"
-
-Выбери действие:
-- "add": добавить новую запись (укажи section: chronicle | grand_major | grand_balls | grand_scandals | rumors | canon)
-- "edit": изменить существующую запись по её id (остальные записи не трогай!)
-- "delete": удалить запись по её id
+Администратор хочет обновить Общий Лор ролевой.
+Текущие записи: {json.dumps(snapshot, ensure_ascii=False)}
+Указание: "{instruction_text}"
 
 Ответь СТРОГО JSON:
-{{"action": "add"|"edit"|"delete", "section": "chronicle", "id": "", "title": "", "text": "красивый итоговый текст по-русски"}}
+{{"action": "add"|"edit"|"delete", "section": "chronicle", "id": "", "title": "", "text": "..."}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
@@ -1347,16 +1335,13 @@ async def apply_admin_world_lore_edit(chat_id, instruction_text):
 
 
 async def apply_admin_char_lore_edit(chat_id, target_uid, target_char, instruction_text):
-    """Админ-правка лора конкретного персонажа."""
     entry, _ = process_wounds_healing(chat_id, target_uid, target_char)
     prompt = f"""
 Администратор вносит правку в Лор персонажа {target_char.get('name')}.
-Текущие данные лора:
-{json.dumps({"history": entry.get("history"), "childhood": entry.get("childhood"), "duels_lore": entry.get("duels_lore"), "reputation": entry.get("reputation"), "wealth_label": entry.get("wealth_label"), "wounds": entry.get("wounds")}, ensure_ascii=False)}
+Текущий лор: {json.dumps({"history": entry.get("history"), "childhood": entry.get("childhood"), "duels_lore": entry.get("duels_lore"), "reputation": entry.get("reputation"), "wealth_label": entry.get("wealth_label"), "wounds": entry.get("wounds")}, ensure_ascii=False)}
+Указание: "{instruction_text}"
 
-Указание администратора: "{instruction_text}"
-
-Верни JSON только с теми полями, которые нужно обновить (или оставь старые без искажений):
+Верни JSON с обновляемыми полями:
 {{"history": null, "childhood": null, "duels_lore": null, "wealth_label": null, "reputation": null, "remove_wound_title": ""}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
@@ -1380,11 +1365,11 @@ async def apply_admin_char_lore_edit(chat_id, target_uid, target_char, instructi
     entry["initialized"] = True
     db_lore["characters"][entry["lore_id"]] = entry
     save_char_lore_db(chat_id, db_lore)
-    return True, f"// ✏️ Лор персонажа <b>{html.escape(target_char.get('name'))}</b> изменён по распоряжению администрации!"
+    return True, f"// ✏️ Лор персонажа <b>{html.escape(target_char.get('name'))}</b> изменён администрацией!"
 
 
 # ==========================
-# Интерфейс и кнопки для /лор и /лор_персонажа
+# Интерфейс и кнопки для /лор
 # ==========================
 
 def get_lore_root_markup(owner_id):
@@ -1448,7 +1433,6 @@ def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_adm
             nav.append(InlineKeyboardButton("След. ➡️", callback_data=f"lore:world:{section}:{page + 1}:{owner_id}"))
         rows.append(nav)
 
-    # Подразделы Грандиозных событий
     if section.startswith("grand_"):
         rows.append([
             InlineKeyboardButton("🎇 Масштабные", callback_data=f"lore:world:grand_major:0:{owner_id}"),
@@ -1456,7 +1440,6 @@ def build_world_lore_view(chat_id, owner_id, section="chronicle", page=0, is_adm
             InlineKeyboardButton("🔥 Скандалы", callback_data=f"lore:world:grand_scandals:0:{owner_id}"),
         ])
 
-    # Главные вкладки Обычного лора
     rows.append([
         InlineKeyboardButton("📜 Хроника", callback_data=f"lore:world:chronicle:0:{owner_id}"),
         InlineKeyboardButton("🎇 Грандиозные", callback_data=f"lore:world:grand_major:0:{owner_id}"),
@@ -1584,7 +1567,7 @@ async def build_char_lore_card_view(
     chat_id, target_uid, char_obj, clicker_tg_id, is_admin_flag,
     tab="history", rel_page=0, businesses_list=None
 ):
-    """Формирует карточку лора персонажа с показателями, историей, болезнями, дуэлями, репутацией и связями."""
+    """Формирует карточку лора персонажа со светским прозвищем, показателями и отдельными мнениями."""
     entry = await initialize_character_lore_from_sheet(chat_id, target_uid, char_obj, businesses_list=businesses_list)
     entry, healed = process_wounds_healing(chat_id, target_uid, char_obj)
     lid = entry["lore_id"]
@@ -1594,9 +1577,13 @@ async def build_char_lore_card_view(
     c_title = html.escape(str(char_obj.get("title", "—")))
     c_estate = html.escape(str(char_obj.get("estate", "—")))
 
+    nick_str = f"🏷️ <i>Светское прозвище:</i> <b>{html.escape(entry.get('court_nickname'))}</b>\n" if entry.get("court_nickname") else ""
+    standing_str = f"🏛️ <i>Положение при дворе:</i> <b>{html.escape(entry.get('court_standing', 'Светский нейтралитет'))}</b>\n"
+
     header = (
         f"👤 <b>ЛОР ПЕРСОНАЖА: {c_name}</b>\n"
         f"<i>{c_title} / {c_estate}</i>\n"
+        f"{nick_str}{standing_str}"
         f"│────────✤────────│\n"
         f"🌟 <b>Репутация:</b> {html.escape(rep_m)}\n"
         f"⚔️ <b>Дуэльная слава:</b> {html.escape(duel_m)}\n"
@@ -1609,7 +1596,6 @@ async def build_char_lore_card_view(
         healed_note = f"\n✨ <i>Зажили раны: {', '.join(html.escape(h) for h in healed)}</i>\n"
 
     db_lore = load_char_lore_db(chat_id)
-    # Ищем связи, где есть история
     char_relations = []
     for pk, rdata in db_lore.get("relations", {}).items():
         if lid in (rdata.get("char1_id"), rdata.get("char2_id")):
@@ -1684,7 +1670,7 @@ async def build_char_lore_card_view(
             sl = char_relations[rel_page * per_p:(rel_page + 1) * per_p]
             body = (
                 f"🤝 <b>Отношения с персонажами (Стр. {rel_page + 1}/{tot_p}):</b>\n"
-                f"<i>Нажмите на имя ниже, чтобы открыть подробную карточку их отношений:</i>"
+                f"<i>Нажмите на связь ниже, чтобы открыть карточку отношений и царские сплетни:</i>"
             )
             for o_id, o_name, rdata in sl:
                 rtype = rdata.get("type", "Связь")
@@ -1713,11 +1699,12 @@ async def build_char_lore_card_view(
         InlineKeyboardButton(f"🤝 Связи ({len(char_relations)})", callback_data=f"lore:cview:{lid}:relations:0:{clicker_tg_id}"),
     ])
 
+    # Разделение мнений: Ролевое мнение при дворе (IC) и Личное во флуде (OOC)
     act_row = [
-        InlineKeyboardButton("👑 Мнение Кати", callback_data=f"lore:opinion:{lid}:{clicker_tg_id}"),
+        InlineKeyboardButton("🎭 При дворе (Ролевая)", callback_data=f"lore:op_ic:{lid}:{clicker_tg_id}"),
+        InlineKeyboardButton("💬 За кулисами (Флуд)", callback_data=f"lore:op_ooc:{lid}:{clicker_tg_id}"),
         InlineKeyboardButton("📄 Анкета", callback_data=f"lore:csheet:{lid}:{clicker_tg_id}"),
     ]
-    # Кнопка заведения, если у персонажа оно есть
     if businesses_list:
         for b_idx, b in enumerate(businesses_list):
             if b.get("owner_name") == char_obj.get("name"):
@@ -1763,6 +1750,7 @@ def build_pair_relation_card_view(chat_id, lid1, lid2, clicker_tg_id):
         f"📜 <b>История моментов:</b>\n{ev_lines}</blockquote>"
     )
     markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👑 Сплетни и вердикт Кати", callback_data=f"lore:op_rel:{lid1}:{lid2}:{clicker_tg_id}")],
         [InlineKeyboardButton("⬅️ К связям", callback_data=f"lore:cview:{lid1}:relations:0:{clicker_tg_id}"),
          InlineKeyboardButton("📖 К истории персонажа", callback_data=f"lore:cview:{lid1}:history:0:{clicker_tg_id}")]
     ])
@@ -1770,7 +1758,6 @@ def build_pair_relation_card_view(chat_id, lid1, lid2, clicker_tg_id):
 
 
 def transfer_character_and_lore(chat_id, lore_id, new_tg_user_id):
-    """Переносит анкету и весь лор персонажа с одного игрока на другого (только для админов)."""
     old_uid, c_idx, char_obj = find_char_by_lore_id(chat_id, lore_id)
     if not char_obj:
         return False, "Персонаж не найден."
@@ -1779,15 +1766,12 @@ def transfer_character_and_lore(chat_id, lore_id, new_tg_user_id):
     if old_uid == new_uid:
         return False, "Этот персонаж уже принадлежит данному пользователю."
 
-    # Забираем у старого владельца
     remove_character(old_uid, c_idx)
-    # Добавляем новому владельцу
     add_character(new_uid, char_obj)
     new_chars = get_characters(new_uid)
     if len(new_chars) == 1:
         set_active_character(new_uid, 0)
 
-    # Обновляем owner_uid в лоре персонажа (отношения по lore_id сохраняются автоматически!)
     db_lore = load_char_lore_db(chat_id)
     if lore_id in db_lore["characters"]:
         db_lore["characters"][lore_id]["owner_uid"] = new_uid
@@ -1797,7 +1781,7 @@ def transfer_character_and_lore(chat_id, lore_id, new_tg_user_id):
 
 
 # ==========================
-# Команда «Что происходит?» (/сцена) на MODEL_LITE с кэшем
+# Команда «Что происходит?» (/сцена)
 # ==========================
 
 def is_scene_query(lower_text):
@@ -1834,14 +1818,14 @@ async def generate_scene_summary(chat_id, requester_char, active_duels_dict=None
             duel_note = "\nАктивные дуэли сейчас: " + "; ".join(d_lines)
 
     prompt = f"""
-Ты — императрица Екатерина II. На основе последних ролевых постов сделай КОРОТКУЮ, понятную сводку на русском языке:
+Ты — императрица Екатерина II. На основе последних ролевых постов сделай КОРОТКУЮ сводку:
 - Кто из персонажей сейчас активен в сцене,
 - В каких локациях они находятся,
 - Что именно сейчас происходит.
-НЕ начинай с приветствий, просто выдай саму сводку (4–7 предложений, со списком локаций/участников).
+Не начинай с приветствий, выдай саму сводку (4–7 предложений).
 {duel_note}
 
-Последние посты ролевой:
+Посты ролевой:
 \"\"\"
 {recent_posts}
 \"\"\"
@@ -1856,14 +1840,13 @@ async def generate_scene_summary(chat_id, requester_char, active_duels_dict=None
 
 
 # ==========================
-# Авто-ловля дуэлей в ролке (Оба подтверждают + 1 час тишины)
+# Авто-ловля дуэлей в ролке
 # ==========================
 
 _DUEL_PREFILTER_STEMS = ("дуэл", "барьер", "перчатк", "секундант", "сатисфакц", "стрелятьс")
 
 
 def touch_pending_duel_activity(chat_id, tg_user_id):
-    """Обновляет время последней активности, если кто-то из двух участников дуэли написал в чат."""
     now = time.time()
     for d in PENDING_AUTO_DUELS.values():
         if d["chat_id"] == int(chat_id) and int(tg_user_id) in (d["p1_tg_id"], d["p2_tg_id"]):
@@ -1871,7 +1854,6 @@ def touch_pending_duel_activity(chat_id, tg_user_id):
 
 
 async def maybe_detect_rp_duel(chat_id, challenger_uid, challenger_tg_id, challenger_char, rp_text, bot, active_duels_dict):
-    """Проверяет РП-пост на прямой вызов к дуэли и шлёт кнопки обоим участникам."""
     if not challenger_char:
         return
     low = rp_text.lower()
@@ -1880,7 +1862,6 @@ async def maybe_detect_rp_duel(chat_id, challenger_uid, challenger_tg_id, challe
     if challenger_uid in active_duels_dict:
         return
 
-    # Не дублируем, если по этой паре уже висит приглашение
     for pd in PENDING_AUTO_DUELS.values():
         if pd["chat_id"] == int(chat_id) and pd["p1_tg_id"] == int(challenger_tg_id):
             return
@@ -1891,19 +1872,15 @@ async def maybe_detect_rp_duel(chat_id, challenger_uid, challenger_tg_id, challe
         return
 
     prompt = f"""
-Проверь этот ролевой пост: вызывает ли персонаж {challenger_char.get('name')} прямо СЕЙЧАС другого персонажа на дуэль?
+Проверь пост: вызывает ли персонаж {challenger_char.get('name')} прямо СЕЙЧАС другого персонажа на дуэль?
 Пост:
 \"\"\"
 {rp_text[:900]}
 \"\"\"
-Возможные персонажи в чате: {', '.join(candidates)}
+Возможные персонажи: {', '.join(candidates)}
 
-ПРАВИЛА:
-1. Если это просто воспоминание о прошлом, шутка, упоминание слова «дуэль» без реального вызова к поединку — is_challenge=false!
-2. Только если это прямой ролевой вызов на дуэль / бросок перчатки конкретному оппоненту — is_challenge=true и точное имя оппонента из списка.
-
-Ответь СТРОГО JSON:
-{{"is_challenge": false, "target_name": ""}}
+Только если это прямой вызов оппоненту к барьеру — is_challenge=true и имя из списка. Иначе false.
+Ответь СТРОГО JSON: {{"is_challenge": false, "target_name": ""}}
 """
     raw, err = await generate_gemini_text_safe(prompt, model_name=MODEL_LITE, fallback_to_lite=False)
     data = parse_json_from_gemini(raw) if raw and not err else None
@@ -1959,7 +1936,6 @@ async def maybe_detect_rp_duel(chat_id, challenger_uid, challenger_tg_id, challe
 
 
 async def cleanup_expired_pending_duels(bot):
-    """Отменяет неактивные вызовы на дуэль через 1 час молчания участников."""
     now = time.time()
     for req_id, d in list(PENDING_AUTO_DUELS.items()):
         if now - d.get("last_activity_at", now) >= DUEL_CONFIRM_TIMEOUT_SEC:
@@ -1979,7 +1955,7 @@ async def cleanup_expired_pending_duels(bot):
 
 
 # ==========================
-# Откат ролевого поста («Катя, забудь про это»)
+# Откат ролевого поста и плашка отношений
 # ==========================
 
 def is_rollback_trigger(lower_text):
