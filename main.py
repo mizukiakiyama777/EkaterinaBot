@@ -4527,25 +4527,27 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
             return
 
-        # 1. Ролевое мнение при дворе (IC) + прозвище
+       # 1. Ролевое мнение при дворе (IC) + прозвище
         if sub == "op_ic":
             lid = parts[2]
             t_uid, _, ch_obj = find_char_by_lore_id(lore_chat_id, lid)
             if not ch_obj:
                 await query.edit_message_text("// Персонаж не найден.")
                 return
-            await query.answer("Изучаю летописи двора...")
+            await query.edit_message_text("// 📜 Императрица изучает летописи двора... ✒️")
             op_txt, nick, stand = await get_katya_ic_opinion_text(lore_chat_id, t_uid, ch_obj)
+            op_txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(op_txt)).strip()
             nick_part = f"\n🏷️ <b>Светское прозвище:</b> {html.escape(nick)}" if nick else ""
+            c_name_safe = html.escape(str(ch_obj.get('name') or 'Персонаж'))
             full_msg = (
                 f"🎭 <b>ВЗГЛЯД ИМПЕРАТРИЦЫ ПРИ ДВОРЕ (РОЛЕВАЯ)</b>\n"
-                f"👤 <b>Персонаж:</b> {html.escape(ch_obj.get('name'))}{nick_part}\n"
+                f"👤 <b>Персонаж:</b> {c_name_safe}{nick_part}\n"
                 f"🏛️ <b>Положение:</b> <i>{html.escape(stand)}</i>\n\n"
                 f"<blockquote expandable>{op_txt}</blockquote>\n\n"
                 f"💡 <i>Это мнение сформировано строго по ролевым поступкам, дуэлям и балам персонажа.</i>"
             )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к лору", callback_data=f"lore:cview:{lid}:history:0:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
+            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
             return
 
         # 2. Личное отношение за кулисами (OOC / во флуде)
@@ -4564,13 +4566,13 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"💡 <i>Это отношение меняется во время ваших живых бесед с Катей в чате и в ЛС.</i>"
             )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к лору", callback_data=f"lore:cview:{lid}:history:0:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
+            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
             return
 
         # 3. Сплетни и вердикт об отношениях между двумя игроками
         if sub == "op_rel":
             lid1, lid2 = parts[2], parts[3]
-            await query.answer("Екатерина припоминает слухи...")
+            await query.edit_message_text("// 👑 Екатерина припоминает светские слухи об этой паре... ✒️")
             gossip_txt = await get_katya_relationship_gossip(lore_chat_id, lid1, lid2)
             _, _, c1 = find_char_by_lore_id(lore_chat_id, lid1)
             _, _, c2 = find_char_by_lore_id(lore_chat_id, lid2)
@@ -4583,7 +4585,7 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"<blockquote expandable>{gossip_txt}</blockquote>"
             )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к отношениям", callback_data=f"lore:crel:{lid1}:{lid2}:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg, reply_markup=kb, parse_mode="HTML")
+            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
             return
 
         if sub == "csheet":
