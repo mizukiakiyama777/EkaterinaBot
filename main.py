@@ -4596,6 +4596,7 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
             return
        # 1. Ролевое мнение при дворе (IC) + прозвище
+ # 1. Ролевое мнение при дворе (IC) + прозвище
         if sub == "op_ic":
             lid = parts[2]
             t_uid, _, ch_obj = find_char_by_lore_id(lore_chat_id, lid)
@@ -4603,19 +4604,29 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text("// Персонаж не найден.")
                 return
             await query.edit_message_text("// 📜 Императрица изучает летописи двора... ✒️")
-            op_txt, nick, stand = await get_katya_ic_opinion_text(lore_chat_id, t_uid, ch_obj)
-            op_txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(op_txt)).strip()
-            nick_part = f"\n🏷️ <b>Светское прозвище:</b> {html.escape(nick)}" if nick else ""
-            c_name_safe = html.escape(str(ch_obj.get('name') or 'Персонаж'))
-            full_msg = (
-                f"🎭 <b>ВЗГЛЯД ИМПЕРАТРИЦЫ ПРИ ДВОРЕ (РОЛЕВАЯ)</b>\n"
-                f"👤 <b>Персонаж:</b> {c_name_safe}{nick_part}\n"
-                f"🏛️ <b>Положение:</b> <i>{html.escape(stand)}</i>\n\n"
-                f"<blockquote expandable>{op_txt}</blockquote>\n\n"
-                f"💡 <i>Это мнение сформировано строго по ролевым поступкам, дуэлям и балам персонажа.</i>"
-            )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к лору", callback_data=f"lore:cview:{lid}:history:0:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
+            try:
+                op_txt, nick, stand = await get_katya_ic_opinion_text(lore_chat_id, t_uid, ch_obj)
+                op_txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(op_txt)).strip()
+                op_txt = re.sub(r'<br\s*/?>', '\n', op_txt, flags=re.IGNORECASE)
+                op_txt = re.sub(r'</?(?:p|div|span|ul|ol|li|h[1-6])\s*[^>]*>', '', op_txt, flags=re.IGNORECASE)
+                nick_part = f"\n🏷️ <b>Светское прозвище:</b> {html.escape(nick)}" if nick else ""
+                c_name_safe = html.escape(str(ch_obj.get('name') or 'Персонаж'))
+                full_msg = (
+                    f"🎭 <b>ВЗГЛЯД ИМПЕРАТРИЦЫ ПРИ ДВОРЕ (РОЛЕВАЯ)</b>\n"
+                    f"👤 <b>Персонаж:</b> {c_name_safe}{nick_part}\n"
+                    f"🏛️ <b>Положение:</b> <i>{html.escape(stand)}</i>\n\n"
+                    f"<blockquote expandable>{op_txt[:2800]}</blockquote>\n\n"
+                    f"💡 <i>Это мнение сформировано строго по ролевым поступкам, дуэлям и балам персонажа.</i>"
+                )
+                try:
+                    await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
+                except TelegramError:
+                    plain_msg = re.sub(r'<[^>]+>', '', full_msg)
+                    await query.edit_message_text(plain_msg[:4000], reply_markup=kb)
+            except Exception as e:
+                print("Ошибка в op_ic:", e)
+                await query.edit_message_text("// Не удалось заглянуть в летописи двора, попробуйте чуть позже.", reply_markup=kb)
             return
 
         # 2. Личное отношение за кулисами (OOC / во флуде)
@@ -4637,23 +4648,33 @@ async def callbacks_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
             return
 
-        # 3. Сплетни и вердикт об отношениях между двумя игроками
+# 3. Сплетни и вердикт об отношениях между двумя игроками
         if sub == "op_rel":
             lid1, lid2 = parts[2], parts[3]
             await query.edit_message_text("// 👑 Екатерина припоминает светские слухи об этой паре... ✒️")
-            gossip_txt = await get_katya_relationship_gossip(lore_chat_id, lid1, lid2)
-            _, _, c1 = find_char_by_lore_id(lore_chat_id, lid1)
-            _, _, c2 = find_char_by_lore_id(lore_chat_id, lid2)
-            n1 = html.escape(c1.get("name", "Герой 1") if c1 else "Герой 1")
-            n2 = html.escape(c2.get("name", "Герой 2") if c2 else "Герой 2")
-
-            full_msg = (
-                f"👑 <b>СВЕТСКИЙ ВЕРДИКТ ЕКАТЕРИНЫ II ОБ ЭТОЙ СВЯЗИ</b>\n"
-                f"<b>{n1}</b> ↔ <b>{n2}</b>\n\n"
-                f"<blockquote expandable>{gossip_txt}</blockquote>"
-            )
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад к отношениям", callback_data=f"lore:crel:{lid1}:{lid2}:{clicker_user_id}")]])
-            await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
+            try:
+                gossip_txt = await get_katya_relationship_gossip(lore_chat_id, lid1, lid2)
+                gossip_txt = re.sub(r'<br\s*/?>', '\n', str(gossip_txt), flags=re.IGNORECASE)
+                gossip_txt = re.sub(r'</?(?:p|div|span|ul|ol|li|h[1-6])\s*[^>]*>', '', gossip_txt, flags=re.IGNORECASE)
+                _, _, c1 = find_char_by_lore_id(lore_chat_id, lid1)
+                _, _, c2 = find_char_by_lore_id(lore_chat_id, lid2)
+                n1 = html.escape(c1.get("name", "Герой 1") if c1 else "Герой 1")
+                n2 = html.escape(c2.get("name", "Герой 2") if c2 else "Герой 2")
+
+                full_msg = (
+                    f"👑 <b>СВЕТСКИЙ ВЕРДИКТ ЕКАТЕРИНЫ II ОБ ЭТОЙ СВЯЗИ</b>\n"
+                    f"<b>{n1}</b> ↔ <b>{n2}</b>\n\n"
+                    f"<blockquote expandable>{gossip_txt[:2800]}</blockquote>"
+                )
+                try:
+                    await query.edit_message_text(full_msg[:4000], reply_markup=kb, parse_mode="HTML")
+                except TelegramError:
+                    plain_msg = re.sub(r'<[^>]+>', '', full_msg)
+                    await query.edit_message_text(plain_msg[:4000], reply_markup=kb)
+            except Exception as e:
+                print("Ошибка в op_rel:", e)
+                await query.edit_message_text("// Вестовые со сплетнями заплутали по дороге, попробуйте ещё раз.", reply_markup=kb)
             return
 
         if sub == "csheet":

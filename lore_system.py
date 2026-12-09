@@ -895,32 +895,51 @@ async def get_katya_character_opinion_text(char_obj, tg_user_id=None, force_refr
     return ans
 
 
+def _sanitize_telegram_html(raw_html):
+    if not raw_html:
+        return ""
+    s = str(raw_html)
+    s = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', s)
+    s = re.sub(r'</?(?:h[1-6]|div|span|ul|ol)\s*[^>]*>', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'<li\s*[^>]*>', '• ', s, flags=re.IGNORECASE)
+    s = re.sub(r'</li>', '\n', s, flags=re.IGNORECASE)
+    s = re.sub(r'</?p\s*[^>]*>', '\n\n', s, flags=re.IGNORECASE)
+    s = re.sub(r'<br\s*/?>', '\n', s, flags=re.IGNORECASE)
+    s = re.sub(r'\n{3,}', '\n\n', s).strip()
+    return s
+
+
 async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh=False):
     """
     Генерирует и кэширует РОЛЕВОЕ мнение Екатерины II при дворе (IC) + СВЕТСКОЕ ПРОЗВИЩЕ.
     (Прозвище знают ТОЛЬКО Катя и игроки, НПС о нём ничего не знают!).
-    Кэш автоматически сбрасывается при изменении фактов лора, ран, дуэлей, слухов или анкеты.
     """
     entry = get_or_create_char_lore_entry(chat_id, target_uid, char_obj)
-    stats = char_obj.get("stats", {})
-    changes = char_obj.get("changes", {})
+    stats = char_obj.get("stats") or {}
+    changes = char_obj.get("changes") or {}
+    hist_val = entry.get("history") or ""
+    wounds_val = entry.get("wounds") or []
+    duels_lore_val = entry.get("duels_lore") or ""
+    rep_val = entry.get("reputation") or {}
+    fam_bonds_val = char_obj.get("family_bonds") or []
+
     sig = (
-        f"{char_obj.get('name')}|{char_obj.get('title')}|{char_obj.get('estate')}|"
-        f"{len(entry.get('history', ''))}|{len(entry.get('wounds', []))}|"
-        f"{stats.get('duels_won', 0)}|{stats.get('duels_lost', 0)}|{len(entry.get('duels_lore', ''))}|"
-        f"{len(changes.get('rumors', []))}|{len(changes.get('tragedies', []))}|"
-        f"{len(changes.get('permanent', []))}|{len(char_obj.get('family_bonds', []))}"
+        f"v2|{char_obj.get('name')}|{char_obj.get('title')}|{char_obj.get('estate')}|"
+        f"{len(hist_val)}|{len(wounds_val)}|"
+        f"{stats.get('duels_won', 0)}|{stats.get('duels_lost', 0)}|{len(duels_lore_val)}|"
+        f"{len(changes.get('rumors') or [])}|{len(changes.get('tragedies') or [])}|"
+        f"{len(changes.get('permanent') or [])}|{len(fam_bonds_val)}"
     )
 
     cached = entry.get("court_opinion_cache")
     if not force_refresh and isinstance(cached, dict) and cached.get("sig") == sig and cached.get("text"):
-        return cached["text"], entry.get("court_nickname", ""), entry.get("court_standing", "Светский нейтралитет")
+        return _sanitize_telegram_html(cached["text"]), entry.get("court_nickname", ""), entry.get("court_standing", "Светский нейтралитет")
 
-    history_snip = entry.get("history", "")[:400]
-    duels_snip = entry.get("duels_lore", "")[:220]
-    rep_snip = entry.get("reputation", {}).get("behavior", "")[:220]
-    wounds_cnt = len(entry.get("wounds", []))
-    rumors_snip = ", ".join(changes.get("rumors", [])[-4:]) or "без особых сплетен"
+    history_snip = str(hist_val)[:400]
+    duels_snip = str(duels_lore_val)[:220]
+    rep_snip = str(rep_val.get("behavior") or "")[:220]
+    wounds_cnt = len(wounds_val)
+    rumors_snip = ", ".join((changes.get("rumors") or [])[-4:]) or "без особых сплетен"
 
     prompt = f"""
 Ты — императрица Екатерина II (Санкт-Петербург 1838 года).
@@ -935,7 +954,7 @@ async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh
 ТВОЯ ЗАДАЧА:
 1. Придумай или обнови меткое светское прозвище в кавычках (2-4 слова, например «Гроза дуэлей с Мойки», «Муза столичных балов», «Холодный лис»). НПС его не знают — это секретный светский эпитет между тобой и игроками!
 2. Определи статус при дворе: "Особый фавор" | "Светский нейтралитет" | "Холодная немилость" | "Царская опала".
-3. Напиши вердикт от лица Екатерины II (живой царский стиль, с лёгкой иронией):
+3. Напиши вердикт от лица Екатерины II (живой царский стиль, с лёгкой иронией). Используй ТОЛЬКО теги <b> и <i> (БЕЗ <br>, <p>, <div>):
 - 👑 <b>Мнение Государыни:</b> (2-3 предложения о ролевых делах героя)
 - 🍷 <b>Что ценит Двор:</b> (1 фраза)
 - ⚡ <b>Чем рискует при дворе:</b> (1 фраза)
@@ -953,7 +972,7 @@ async def get_katya_ic_opinion_text(chat_id, target_uid, char_obj, force_refresh
     if isinstance(data, dict):
         nick = str(data.get("nickname") or entry.get("court_nickname") or "").strip()
         stand = str(data.get("standing") or "Светский нейтралитет").strip()
-        op_text = str(data.get("opinion_html") or "Государыня внимательно следит за деяниями сего дворянина при дворе.").strip()
+        op_text = _sanitize_telegram_html(data.get("opinion_html") or "Государыня внимательно следит за деяниями сего дворянина при дворе.")
     else:
         nick = entry.get("court_nickname") or "«Придворная загадка»"
         stand = "Светский нейтралитет"
