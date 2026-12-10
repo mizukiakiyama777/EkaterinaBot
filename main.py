@@ -351,45 +351,65 @@ def schedule_auto_delete(bot, chat_id, message_id, delay=20):
     t.add_done_callback(BACKGROUND_TASKS.discard)
 
 
+def clean_katya_reply_text(raw_answer):
+    if not raw_answer:
+        return ""
+    ans = str(raw_answer).strip()
+    ans = re.sub(r'^(?:Answering in-character|Thinking Process|I will answer|Here is the response)[^\n]*\n*', '', ans, flags=re.IGNORECASE).strip()
+    ans = re.sub(r'^\*?\((?:answering|in-character)[^)]*\)\*?\s*', '', ans, flags=re.IGNORECASE).strip()
+    ans = re.sub(r'^//+\s*(?:\n+|\|\|\|\s*)+', '// ', ans)
+    ans = re.sub(r'^//+\s*', '// ', ans)
+    if not ans.startswith("//"):
+        ans = "// " + ans
+    if "|||" in ans:
+        segs = [re.sub(r'^//+\s*', '', s).strip() for s in ans.split("|||")]
+        segs = [s for s in segs if re.search(r'[а-яА-ЯёЁa-zA-Z0-9]', s)]
+        if not segs:
+            return "// *Изящным жестом поправляет веер.*"
+        ans = "// " + " ||| ".join(segs)
+    return ans
+
+
 async def send_katya_split_reply(update_msg, bot, chat_id, answer, allow_split=True, suffix=""):
-    """Отправляет ответ Кати (при необходимости разбивая на 2 сообщения) и добавляет плашку отношений в конец."""
+    """Отправляет ответ Кати (делит на 2 живых сообщения по |||, оба с //, без пустых //) и добавляет плашку отношений."""
     if not answer:
         return
 
     full_text = f"{answer}{suffix}" if suffix else answer
 
-    if not allow_split or "<blockquote" in answer.lower() or len(full_text) > 3800:
-        if len(full_text) > 4000:
-            await send_long_html(update_msg, full_text)
+    if not allow_split or "|||" not in answer or "<blockquote" in answer.lower() or len(full_text) > 3800:
+        clean_single = full_text.replace("|||", "\n\n")
+        if len(clean_single) > 4000:
+            await send_long_html(update_msg, clean_single)
         else:
             try:
-                await update_msg.reply_text(full_text, parse_mode="HTML")
+                await update_msg.reply_text(clean_single, parse_mode="HTML")
             except Exception:
-                await update_msg.reply_text(full_text)
+                await update_msg.reply_text(clean_single)
         return
 
-    parts = []
-    if "|||" in answer:
-        raw_parts = [p.strip() for p in answer.split("|||") if p.strip()]
-        if len(raw_parts) >= 2:
-            parts = [raw_parts[0], "\n\n".join(raw_parts[1:])] if len(raw_parts) > 3 else raw_parts
-    else:
-        raw_parts = [p.strip() for p in re.split(r'\n\s*\n', answer) if p.strip()]
-        is_list = any(re.match(r'^(\d+\.|[•\-\*])\s', p) for p in raw_parts[1:]) if len(raw_parts) > 1 else False
-        if len(raw_parts) >= 2 and not is_list:
-            parts = [raw_parts[0], "\n\n".join(raw_parts[1:])]
+    has_rp_prefix = answer.lstrip().startswith("//")
+    raw_parts = [re.sub(r'^//+\s*', '', p).strip() for p in answer.split("|||")]
+    parts = [p for p in raw_parts if re.search(r'[а-яА-ЯёЁa-zA-Z0-9]', p)]
 
-    if len(parts) <= 1:
+    if len(parts) > 2:
+        parts = [parts[0], "\n\n".join(parts[1:])]
+
+    if not parts:
+        return
+
+    if len(parts) == 1:
+        single_out = f"// {parts[0]}" if has_rp_prefix else parts[0]
+        if suffix:
+            single_out += suffix
         try:
-            await update_msg.reply_text(full_text, parse_mode="HTML")
+            await update_msg.reply_text(single_out, parse_mode="HTML")
         except Exception:
-            await update_msg.reply_text(full_text)
+            await update_msg.reply_text(single_out)
         return
 
-    has_rp_prefix = parts[0].startswith("//")
-    for idx, part in enumerate(parts):
-        if idx > 0 and has_rp_prefix and not part.startswith("//"):
-            part = "// " + part
+    for idx, body in enumerate(parts):
+        part = f"// {body}" if has_rp_prefix else body
         if idx == len(parts) - 1 and suffix:
             part = f"{part}{suffix}"
 
@@ -401,6 +421,7 @@ async def send_katya_split_reply(update_msg, bot, chat_id, answer, allow_split=T
         else:
             try:
                 await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                await asyncio.sleep(0.8)
             except Exception:
                 pass
             try:
@@ -3214,7 +3235,11 @@ async def ask_katya_image(images, text, user_id, username=None, from_reply_check
         "Внутренний канон ролевой вселенной:\n" + LORE,
         rules_block,
         society_registry,
-        "ЖИВОЙ ФОРМАТ ОБЩЕНИЯ: Если хочешь отправить две короткие реплики подряд, раздели их строкой ||| или пустой строкой.",
+        "ЖИВАЯ РЕЧЬ И ФОРМАТ:\n"
+        "- Говори как настоящая живая женщина и Императрица XIX века — естественно, тепло, с юмором или лёгкой колкостью, без сухости и казённых фраз ИИ.\n"
+        "- НЕ используй современный интернет-сленг и англицизмы (никаких «ок», «норм», «вайб», «кринж», «топ», «чел», «жиза», «прикол», «сорян», «рандом» и т.п.).\n"
+        "- Начинай ответ сразу с «// » и текста на той же строке (НИКОГДА не оставляй «//» отдельно на пустой строке!).\n"
+        "- Если хочешь ответить двумя живыми сообщениями подряд (например, сначала короткая реакция или эмоция, а следом основная мысль) — смело разделяй их знаком «|||» (бот сам отправит их как два сообщения с «// »).",
         "Ты — императрица Екатерина II. Оценивай изображения с высоты императорского вкуса и реалий 1838 года.\n"
         "1. ЕСЛИ ПРИСЛАН НАРЯД/ПЛАТЬЕ: Оценивай строго с одной из фраз в начале: «Нет, нельзя.», «Да, можно.», «Скорее да, но с оговорками.» или «Да, но с оговоркой.».\n"
         "2. ЕСЛИ ПРИСЛАН АЛЬБОМ НАРЯДОВ: Разбери и сравни их по очереди.\n"
@@ -3249,8 +3274,7 @@ async def ask_katya_image(images, text, user_id, username=None, from_reply_check
     if not answer:
         return "// Я не смогла разглядеть данные изображения либо они претят нормам приличия."
 
-    if not answer.startswith("//"):
-        answer = "// " + answer
+    answer = clean_katya_reply_text(answer)
 
     if active_character and not from_reply_check:
         ans_low = answer.lower()
@@ -3706,14 +3730,18 @@ async def ask_katya(text, user_id, username=None, check_rules_mode=False):
         f"🗓️ ФОНОВЫЕ ЗНАНИЯ О МИРЕ (1838 ГОД): {season_info}. НЕ называй дату, год, день недели или время суток сама по себе, если прямо не спросили.",
         "ПРАВИЛО ИСТОРИЧЕСКОЙ ТОЧНОСТИ: Если спрашивают о реальных исторических фактах — сначала дай ТОЧНЫЙ исторический факт, а затем краткий царский комментарий.",
         "УМЕНИЕ СТАВИТЬ РЕАКЦИИ: Ты умеешь ставить эмодзи-реакции (система делает это за тебя). Не говори, что технически не умеешь.",
-        "ЖИВОЙ ФОРМАТ ОБЩЕНИЯ: Если хочешь отправить две отдельные реплики подряд (например, сначала короткую эмоцию, затем основную мысль), раздели их строкой ||| или пустой строкой.",
         COMMANDS_KNOWLEDGE,
         "Внутренний канон мира:\n" + LORE,
         rules_eval_block,
         society_registry,
         other_chars_block,
         "\n\n".join(group_context_blocks),
-        "Отвечай как в живом разговоре, глубоко погружаясь в атмосферу XIX века. Будь величественной, ироничной, мудрой и снисходительной.",
+        "ЖИВАЯ РЕЧЬ И ФОРМАТ (СОБЛЮДАЙ СТРОГО!):\n"
+        "- Общайся как живая, остроумная, харизматичная Императрица XIX века: по-человечески, с живыми интонациями, эмоциями и характером, но без ятей/ъ и без казённого стиля ИИ.\n"
+        "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЁН современный молодёжный/интернетный сленг и англицизмы (никаких «окей/ок», «норм», «топ», «вайб», «кринж», «краш», «рофл», «чел», «бро», «хз», «жиза», «кайф», «прикол», «душнила», «сорян», «рандом», «фича», «забей», «пруф» и т.п.)!\n"
+        "- Даже если во флуде выше игроки пишут сленгом — ты всё понимаешь, но сама НИКОГДА не перенимаешь их словечки (даже команды объясняй по-русски: «ответ на сообщение» вместо «реплай»).\n"
+        "- Начинай ответ сразу с «// » и самой реплики на той же строке (НИКОГДА не отправляй «//» отдельно и не делай лишних пробелов после «// »).\n"
+        "- Как в живой переписке, ты можешь часто отвечать двумя короткими сообщениями подряд — просто ставь между ними знак «|||», и в обеих частях пиши осмысленный текст.",
     ]
 
     if real_user_id == OWNER_ID:
@@ -3756,12 +3784,8 @@ async def ask_katya(text, user_id, username=None, check_rules_mode=False):
 
     if not answer:
         answer = "// (Екатерина лишь изящно взмахнула веером и предпочла сменить тему разговора...)"
-# Вырезаем утечки системных мыслей нейросети на английском
-    answer = re.sub(r'^(?:Answering in-character|Thinking Process|I will answer|Here is the response)[^\n]*\n*', '', answer, flags=re.IGNORECASE).strip()
-    # Если нейросеть почему-то выдала в начале служебный блок в скобках
-    answer = re.sub(r'^\*?\((?:answering|in-character)[^)]*\)\*?\s*', '', answer, flags=re.IGNORECASE).strip()
-    if not answer.startswith("//"):
-        answer = "// " + answer
+
+    answer = clean_katya_reply_text(answer)
 
     history.append("Пользователь: " + text)
     history.append("Катя: " + answer.replace("|||", "\n\n"))
