@@ -5614,21 +5614,20 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prev_info = ACTIVE_SCENE_NPCS.get(replied_msg.message_id, {})
             target_query = prev_info.get("name", "НПС")
 
-        chars_u = get_characters(user_id)
-        active_c = ACTIVE_CHARACTER.get(user_id) or (chars_u[0] if chars_u else None)
+        # Находим активного персонажа игрока даже если анкета создана в ЛС
+        active_c = get_real_active_character(user_id, sender_user_id)
         if user_post:
             det_c, det_ok = detect_rp_character_for_user(user_id, user_post)
             if det_ok and det_c:
                 active_c = det_c
         p_name = active_c.get("name", first_name) if active_c else first_name
-    
+
         other_char = None
         other_tg_id = None
         if is_reply_to_other and replied_msg:
             other_tg_id = replied_msg.from_user.id
             r_uid = f"{chat_id}:{other_tg_id}"
-            r_chars = get_characters(r_uid)
-            other_char = ACTIVE_CHARACTER.get(r_uid) or (r_chars[0] if r_chars else None)
+            other_char = get_real_active_character(r_uid, other_tg_id)
 
         recent_rp = get_memory(f"rp:{chat_id}")[-8:] if chat_id < 0 else []
 
@@ -5641,20 +5640,29 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
         if err or not npc_post:
-         await update.message.reply_text(f"// {err or 'НПС не смог ответить.'}", parse_mode="HTML")
-         return
+            await update.message.reply_text(f"// {err or 'НПС не смог ответить.'}", parse_mode="HTML")
+            return
 
         full_reply = format_npc_post_full_message(npc_post, translations, npcs_list, katya_ooc)
-        sent_npc = await update.message.reply_text(full_reply, parse_mode="HTML")
 
-        # Запоминаем в кэш активной сцены для продолжения диалога реплаями
-        if npcs_list:
+        # Безопасная отправка с защитой от битого HTML и превышения лимита
+        sent_npc = None
+        try:
+            if len(full_reply) > 4000:
+                await send_long_html(update.message, full_reply)
+            else:
+                sent_npc = await update.message.reply_text(full_reply, parse_mode="HTML")
+        except TelegramError:
+            clean_plain = re.sub(r'</?(?:b|i|u|s|blockquote|code|pre|a)[^>]*>', '', full_reply)
+            sent_npc = await update.message.reply_text(clean_plain[:4000])
+
+        if sent_npc and npcs_list:
             ACTIVE_SCENE_NPCS[sent_npc.message_id] = npcs_list[0]
 
-        # Записываем пост в летопись РП
-        if chat_id < 0:
+        if chat_id < 0 and npc_post:
             sp_name = npcs_list[0].get("name", "НПС") if npcs_list else "НПС"
-            append_group_rp_message(chat_id, sp_name, npc_post, msg_id=sent_npc.message_id)
+            msg_identifier = sent_npc.message_id if sent_npc else update.message.message_id
+            append_group_rp_message(chat_id, sp_name, npc_post, msg_id=msg_identifier)
         return
 
 # ==========================

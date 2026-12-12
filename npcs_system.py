@@ -123,7 +123,8 @@ def save_npcs_db(chat_id, data):
 
 def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
     """Распознаёт родство (отец -> Вольфганг) или ищет прямое имя в реестре живых НПС и некрологе."""
-    q = query_str.lower().strip(" :.,!?«»")
+    # Очищаем не только знаки препинания, но и скобки [] ()
+    q = query_str.lower().strip(" :.,!?«»[]()")
     if not q:
         return None, None
 
@@ -134,14 +135,14 @@ def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
         for b in active_char.get("family_bonds", []):
             if b.get("type") != "npc":
                 continue
-            b_role = str(b.get("role", "")).lower()
-            b_name = str(b.get("name", "")).lower()
+            b_role = str(b.get("role", "")).lower().strip(" []()")
+            b_name = str(b.get("name", "")).lower().strip(" []()")
             if (b_role and (q == b_role or q in b_role or b_role in q)) or (b_name and (q == b_name or q in b_name)):
                 for npc in db.get("active", []):
-                    if npc.get("name", "").lower() == b_name:
+                    if npc.get("name", "").lower().strip() == b_name:
                         return npc, b.get("role")
                 for d_npc in db.get("necrology", []):
-                    if d_npc.get("name", "").lower() == b_name:
+                    if d_npc.get("name", "").lower().strip() == b_name:
                         return d_npc, f"{b.get('role')} (погиб)"
                 return {
                     "name": b.get("name"),
@@ -154,20 +155,19 @@ def resolve_npc_name_or_kinship(chat_id, query_str, active_char):
 
     # 2. Ищем среди активных городских/деловых НПС
     for npc in db.get("active", []):
-        n_low = npc.get("name", "").lower()
-        aliases = [str(a).lower() for a in npc.get("aliases", [])]
-        if q == n_low or q in n_low or n_low in q or q in aliases:
+        n_low = npc.get("name", "").lower().strip()
+        aliases = [str(a).lower().strip() for a in npc.get("aliases", [])]
+        if n_low and (q == n_low or (len(q) >= 3 and q in n_low) or (len(n_low) >= 3 and n_low in q) or q in aliases):
             return npc, npc.get("kinship")
 
-    # 3. Проверяем некролог и для обычных городских НПС (чтобы мёртвые не воскресали!)
+    # 3. Проверяем некролог (только с точной проверкой, чтобы не ловить пустые имена)
     for d_npc in db.get("necrology", []):
-        n_low = d_npc.get("name", "").lower()
-        aliases = [str(a).lower() for a in d_npc.get("aliases", [])]
-        if q == n_low or q in n_low or n_low in q or q in aliases:
+        n_low = d_npc.get("name", "").lower().strip()
+        aliases = [str(a).lower().strip() for a in d_npc.get("aliases", [])]
+        if n_low and (q == n_low or (len(q) >= 4 and q == n_low) or q in aliases):
             return d_npc, d_npc.get("kinship")
 
     return None, None
-
 
 def _find_mentioned_business_context(chat_id, query_text, post_text):
     """Если действие происходит в одном из заведений игроков — подтягивает его персонал из реестра."""
@@ -871,7 +871,45 @@ async def handle_family_callback(query, context, clicker_user_id, is_adm, chat_i
         ])
         await query.edit_message_text("// Кем этот персонаж приходится вашему герою?", reply_markup=kb)
         return
+    if sub == "sel_target":
+        t_cidx = int(parts[2])
+        draft = context.user_data.pop("fam_bond_draft", None)
+        if not draft or t_cidx >= len(draft["t_chars"]):
+            await query.edit_message_text("// Время выбора истекло. Начните привязку заново через /семья.")
+            return
 
+        st_plr = draft["st_plr"]
+        t_char = draft["t_chars"][t_cidx]
+        my_char = draft["my_chars"][st_plr["c_idx"]]
+        t_uid = draft["t_uid"]
+        t_tg_id = draft["t_tg_id"]
+        t_uname = draft["t_uname"]
+
+        req_id = f"fb{int(time.time())}{random.randint(10, 99)}"
+        PENDING_BOND_REQUESTS[req_id] = {
+            "from_uid": st_plr["uid"], "from_tg_id": clicker_user_id, "from_uname": draft.get("my_uname") or "",
+            "from_char_idx": st_plr["c_idx"], "from_char_name": my_char.get("name", "Персонаж"),
+            "to_uid": t_uid, "to_tg_id": t_tg_id, "to_uname": t_uname or "",
+            "to_char_idx": t_cidx, "to_char_name": t_char.get("name", "Персонаж"),
+            "role_for_from": st_plr["role"], "role_for_to": st_plr["rev_role"],
+        }
+        mention = f"@{t_uname}" if t_uname else f'<a href="tg://user?id={t_tg_id}">{html.escape(t_char.get("name"))}</a>'
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Подтвердить узы", callback_data=f"fambond_req:yes:{req_id}"),
+            InlineKeyboardButton("❌ Отклонить", callback_data=f"fambond_req:no:{req_id}"),
+        ]])
+        await query.edit_message_text(
+            f"// 💌 Запрос отправлен! Ждём согласия от {mention}.\n"
+            f"Связываем: <b>{html.escape(my_char.get('name'))}</b> ({html.escape(st_plr['role'])}) ↔ <b>{html.escape(t_char.get('name'))}</b> ({html.escape(st_plr['rev_role'])}).",
+            parse_mode="HTML"
+        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"// 💌 {mention}, персонаж <b>{html.escape(my_char.get('name'))}</b> предлагает связать узы: <b>{html.escape(st_plr['role'])}</b> для вашей анкеты <b>{html.escape(t_char.get('name'))}</b>.\nПодтверждаете?",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+        return
     if sub == "role":
         r_code, btype, c_idx = parts[2], parts[3], int(parts[4])
         if r_code == "custom":
@@ -1035,44 +1073,106 @@ async def handle_family_text_state(update, context, sender_user_id, username, ch
             await update.message.reply_text("// Отменено.")
             return True
 
+        all_db = load_characters()
         resolve_fn = _m_attr("resolve_target_user_from_message")
-        t_tg_id, t_uid, t_uname, _ = resolve_fn(update, text, chat_id) if callable(resolve_fn) else (None, None, "", "")
-        if not t_tg_id:
-            all_db = load_characters()
-            q = lower.strip("«»\"'.,!? ")
-            for uid_k, c_list in all_db.items():
-                if uid_k.endswith("_active") or not uid_k.startswith(f"{chat_id}:") or not c_list:
-                    continue
-                for ch in c_list:
-                    if q in str(ch.get("name", "")).lower():
-                        t_uid = uid_k
-                        t_tg_id = int(uid_k.split(":")[1])
-                        break
-                if t_uid:
+        t_tg_id, _, t_uname, _ = resolve_fn(update, text, chat_id) if callable(resolve_fn) else (None, None, "", "")
+
+        t_chars = []
+        t_uid = None
+        q = lower.strip("«»\"'.,!?@ ")
+
+        # 1. Если ввели @username — ищем и в USERS_META, и по совпадению юзернейма в базе
+        if text.strip().startswith("@"):
+            clean_u = text.strip().lstrip("@").lower()
+            t_uname = clean_u
+            users_meta_dict = _m_attr("USERS_META") or {}
+            for uid_k, u_data in users_meta_dict.items():
+                if str(u_data.get("username", "")).lower() == clean_u:
+                    t_tg_id = int(uid_k)
                     break
 
-        if not t_tg_id or not t_uid:
-            await update.message.reply_text("// Не удалось найти этого игрока! Укажите его <code>@username</code> или ответьте (Reply) на его сообщение.", parse_mode="HTML")
-            return True
+        # 2. Ищем анкеты по числовому ID
+        if t_tg_id:
+            suffix = f":{t_tg_id}"
+            for k, v in all_db.items():
+                if not k.endswith("_active") and (k == str(t_tg_id) or k.endswith(suffix)) and v:
+                    t_chars = v
+                    t_uid = k
+                    break
 
-        t_chars = get_characters(t_uid)
+        # 3. Если по юзернейму не нашли — ищем по имени персонажа по всей базе
+        if not t_chars and q:
+            for k, v in all_db.items():
+                if k.endswith("_active") or not v:
+                    continue
+                for ch in v:
+                    c_name_low = str(ch.get("name", "")).lower()
+                    if q == c_name_low or q in c_name_low:
+                        t_chars = v
+                        t_uid = k
+                        if ":" in k and k.split(":")[-1].isdigit():
+                            t_tg_id = int(k.split(":")[-1])
+                        break
+                if t_chars:
+                    break
+
+        # 4. Находим анкету самого автора запроса
         my_chars = get_characters(st_plr["uid"])
-        if not t_chars or not (0 <= st_plr["c_idx"] < len(my_chars)):
-            await update.message.reply_text("// У этого игрока пока нет анкеты персонажа.")
+        if not my_chars:
+            suffix_my = f":{sender_user_id}"
+            for k, v in all_db.items():
+                if not k.endswith("_active") and (k == str(sender_user_id) or k.endswith(suffix_my)) and v:
+                    my_chars = v
+                    st_plr["uid"] = k
+                    break
+
+        if not my_chars or not (0 <= st_plr["c_idx"] < len(my_chars)):
+            await update.message.reply_text("// Ошибка: не удалось определить вашу собственную анкету. Откройте /семья заново.")
             return True
 
-        t_active_idx = load_characters().get(t_uid + "_active", 0)
-        if not isinstance(t_active_idx, int) or not (0 <= t_active_idx < len(t_chars)):
-            t_active_idx = 0
+        if not t_chars or not t_tg_id:
+            await update.message.reply_text(
+                "// ❌ Не удалось найти персонажа! Попробуйте написать <b>точное имя персонажа</b> (например: <i>Риккардо</i>) "
+                "или ответьте (Reply) на любое сообщение этого игрока в чате.",
+                parse_mode="HTML"
+            )
+            return True
 
         my_char = my_chars[st_plr["c_idx"]]
-        t_char = t_chars[t_active_idx]
+
+        # ЕСЛИ У ДРУГА НЕСКОЛЬКО ПЕРСОНАЖЕЙ — ДАЁМ ВЫБОР КНОПКАМИ!
+        if len(t_chars) > 1:
+            context.user_data["fam_bond_draft"] = {
+                "st_plr": st_plr,
+                "t_uid": t_uid,
+                "t_tg_id": t_tg_id,
+                "t_uname": t_uname,
+                "t_chars": t_chars,
+                "my_chars": my_chars,
+                "my_uname": username or ""
+            }
+            btn_rows = []
+            for idx_c, tc in enumerate(t_chars):
+                c_title = tc.get("title", "")
+                label = f"{tc.get('name')} ({c_title})" if c_title and c_title != "—" else tc.get('name')
+                btn_rows.append([InlineKeyboardButton(f"👤 {label}"[:38], callback_data=f"fam:sel_target:{idx_c}:{sender_user_id}")])
+            btn_rows.append([InlineKeyboardButton("❌ Отмена", callback_data=f"ev_mode:cancel:{sender_user_id}")])
+
+            await update.message.reply_text(
+                f"// 👥 У этого игрока несколько персонажей! Выберите, кого именно связываем узами с <b>{html.escape(my_char.get('name'))}</b>:",
+                reply_markup=InlineKeyboardMarkup(btn_rows),
+                parse_mode="HTML"
+            )
+            return True
+
+        # ЕСЛИ ПЕРСОНАЖ ВСЕГО ОДИН — СРАЗУ ШЛЁМ ЗАПРОС
+        t_char = t_chars[0]
         req_id = f"fb{int(time.time())}{random.randint(10, 99)}"
         PENDING_BOND_REQUESTS[req_id] = {
             "from_uid": st_plr["uid"], "from_tg_id": sender_user_id, "from_uname": username or "",
             "from_char_idx": st_plr["c_idx"], "from_char_name": my_char.get("name", "Персонаж"),
             "to_uid": t_uid, "to_tg_id": t_tg_id, "to_uname": t_uname or "",
-            "to_char_idx": t_active_idx, "to_char_name": t_char.get("name", "Персонаж"),
+            "to_char_idx": 0, "to_char_name": t_char.get("name", "Персонаж"),
             "role_for_from": st_plr["role"], "role_for_to": st_plr["rev_role"],
         }
         mention = f"@{t_uname}" if t_uname else f'<a href="tg://user?id={t_tg_id}">{html.escape(t_char.get("name"))}</a>'
