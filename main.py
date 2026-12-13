@@ -5904,7 +5904,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_users_meta()
 
         header = (
-            f"👑 <b>ВЫСОЧАЙШИЙ {title_word} ЕКАТЕРИНЫ II</b>\n"
+            f"👑 <b>ВЫСОЧАЙШИЙ {title_word} ЕГО ИМПЕРАТОРСКОГО ВЕЛИЧЕСТВА</b>\n"
             f"ㅤㅤ∴ ════ ∴ ✦ ∴ ════ ∴\n"
             f"<i>// Над Петербургом разносится колокольный звон, глашатаи разворачивают гербовые свитки!</i>\n\n"
             f"📜 <b>Повод:</b>\n"
