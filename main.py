@@ -1755,6 +1755,20 @@ def save_users_meta():
 load_users_meta()
 
 
+def get_random_liko_emoji():
+    emoji_ranges = [
+        (0x1F600, 0x1F64F),  # Смайлы и лица
+        (0x1F400, 0x1F43E),  # Животные
+        (0x1F330, 0x1F37F),  # Еда, растения, напитки
+        (0x1F380, 0x1F3C4),  # Развлечения и праздники
+        (0x1F440, 0x1F4AA),  # Жесты и значки
+        (0x1F910, 0x1F97F),  # Разные современные эмодзи
+        (0x1F980, 0x1F9AE),  # Фауна
+    ]
+    start, end = random.choice(emoji_ranges)
+    return chr(random.randint(start, end))
+
+
 def update_user_meta(tg_user_id, username, first_name):
     uid_str = str(tg_user_id)
     uname = username or ""
@@ -1762,7 +1776,10 @@ def update_user_meta(tg_user_id, username, first_name):
     old = USERS_META.get(uid_str)
     if old and old.get("username", "") == uname and old.get("first_name", "") == fname:
         return
-    USERS_META[uid_str] = {"username": uname, "first_name": fname}
+    updated = dict(old) if isinstance(old, dict) else {}
+    updated["username"] = uname
+    updated["first_name"] = fname
+    USERS_META[uid_str] = updated
     save_users_meta()
 
 
@@ -2600,7 +2617,7 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 COMMANDS_KNOWLEDGE = """
 СПРАВОЧНИК ТВОИХ КОМАНД (подсказывай игрокам, если спрашивают, как что-то сделать):
-- Анкеты: /новая_анкета (создать героя), /анкета (посмотреть свою анкету, удалить, открыть лор и мнение Кати), /мои_персонажи (переключиться между героями, указать дату рождения, удалить анкету), /изменить_анкету (поправить поля), /выбрать_персонажа [№], /удалить_персонажа.
+- Анкеты и Статусы: /новая_анкета (создать героя), /анкета (посмотреть свою анкету, удалить, открыть лор и мнение Кати), /мои_персонажи (переключиться между героями, указать дату рождения, удалить анкету), /изменить_анкету (поправить поля), /выбрать_персонажа [№], /удалить_персонажа, /добавить_статус (внести временный, постоянный статус, слух или трагедию), /удалить_статус, /отношения_кати.
 - НПС и Семья: /нпс [кто]: [пост] (отыграть за любого НПС, отца, мачеху или лавочника; при реплае на их ответ диалог продолжается сам!), /нпс_реестр или /реестр_нпс (посмотреть всех жителей и некролог).
 - Лор и Сцена: /лор (открыть общий лор и лор персонажей), /лор [Имя] или «лор Имя», /слухи или «что известно свету» (Анти-МГ сводка только открытой молвы Петербурга), «Катя, добавь в лор [раздел/слухов] ...», /сцена или «Катя, что происходит?» / «где все?» (2 цитаты: параллельные сцены ролевой и флуд), «Катя, забудь про это» (откат 1 поста) и /откат_сцены / «Катя, откати сцену» (массовый откат ветки).
 - Оценка и Помощь: реплай на чужой пост или фото с вопросом «Кать, а так можно?» (проверка по правилам 1838 года), /правила, /пункт [№], /совет [вопрос] (совет по отыгрышу).
@@ -2608,7 +2625,7 @@ COMMANDS_KNOWLEDGE = """
 - Дуэли и События: /дуэль @username (вызвать на дуэль — плюс Катя сама ловит вызов из РП-поста!), /дуэль_победа, /дуэль_поражение, /дуэль_отмена, /статистика, /event (случайное ролевое событие).
 - Письма и Газета: /письмо (составить дореформенное письмо), /групповое_письмо, /редакция [текст] (подать объявление в газету), /архив_газет.
 - Арт и Поиск: /студия (настройка внешности, стиля и режима для артов — требуется сдать короткий тест в ЛС), /арт [описание], /поиск [запрос].
-- Прочее: /репорт [текст] (написать разработчику), /clear (очистить личную память диалога).
+- - Прочее: /лико [смайлик] (выбрать свой смайлик для созыва), /приказ / /зов / /созыв / /все [повод] (созыв всех участников для админов), /репорт [текст] (написать разработчику), /clear (очистить личную память диалога).
 """
 
 
@@ -2669,6 +2686,7 @@ def build_help_view(owner_id, category="menu", is_admin_flag=False):
         ),
         "art": (
             "<b>🎨 Арт-студия, Поиск и Прочее</b>\n"
+            "• <code>/лико [смайлик]</code> — посмотреть или выбрать свой смайлик для созыва.\n"
             "• <code>/студия</code> (<code>/studio</code>) — настройка внешности, стиля и формата для артов.\n"
             "• <code>/арт [описание]</code> (<code>/нарисуй</code>) — нарисовать картину.\n"
             "• <code>/поиск [запрос]</code> (<code>/search</code>) — поиск в интернете с источниками.\n"
@@ -2686,6 +2704,7 @@ def build_help_view(owner_id, category="menu", is_admin_flag=False):
         ),
         "admin": (
             "<b>👑 Полномочия модерации и владельцев</b>\n"
+            "• <code>/приказ</code>, <code>/зов</code>, <code>/созыв</code>, <code>/собрание</code>, <code>/все</code>, <code>/all [повод]</code> — общий созыв участников группы смайликами.\n"
             "• <code>/сказать [текст]</code> / <code>/объявить [текст]</code> (в ЛС) — передать слово Екатерины в группу (с автозакрепом).\n"
             "• <code>Катя, измени в общем лоре ...</code> / <code>Катя, измени в лоре персонажа [Имя] ...</code>.\n"
             "• <code>/праздник_вкл</code> / <code>/праздник_выкл</code> / <code>/мини_событие</code>.\n"
@@ -3598,9 +3617,10 @@ async def analyze_dialogue_for_status_and_relationship(user_text, katya_answer, 
 Ответ Кати: "{katya_answer}"
 
 ЗАДАЧА 1 — СТАТУСЫ/СЛУХИ:
+- Если игрок в диалоге прямо просит тебя внести/добавить или убрать временный статус (temporary), постоянный статус (permanent), слух (rumors) или трагедию (tragedies) себе или другому персонажу из реестра -> обязательно выполни (status_action="add" или "remove", нужный status_type, и target_character_name если это другой персонаж).
 - Слух про ДРУГОГО персонажа из реестра -> status_action="add", status_type="rumors", target_character_name="Точное имя", status_text="текст".
 - Важное сюжетное происшествие СЕБЕ -> status_action="add"/"remove", status_type="temporary"/"permanent"/"tragedies"/"rumors", target_character_name="", status_text="текст".
-- Обычная болтовня/вопрос -> status_action="none".
+- Обычная болтовня/вопрос без просьбы о статусе -> status_action="none".
 
 {rel_instruction}
 
@@ -3735,6 +3755,7 @@ async def ask_katya(text, user_id, username=None, check_rules_mode=False):
         f"🗓️ ФОНОВЫЕ ЗНАНИЯ О МИРЕ (1838 ГОД): {season_info}. НЕ называй дату, год, день недели или время суток сама по себе, если прямо не спросили.",
         "ПРАВИЛО ИСТОРИЧЕСКОЙ ТОЧНОСТИ: Если спрашивают о реальных исторических фактах — сначала дай ТОЧНЫЙ исторический факт, а затем краткий царский комментарий.",
         "УМЕНИЕ СТАВИТЬ РЕАКЦИИ: Ты умеешь ставить эмодзи-реакции (система делает это за тебя). Не говори, что технически не умеешь.",
+        "УМЕНИЕ УПРАВЛЯТЬ СТАТУСАМИ: Ты умеешь вносить и убирать в анкетах персонажей временные и постоянные статусы, а также слухи и трагедии (после твоего ответа система сама выводит кнопки подтверждения). Никогда не говори, что технически не можешь вносить статусы — если игрок просит или этого требует сюжет, соглашайся как Императрица (либо подсказывай команду /добавить_статус и /удалить_статус).",
         COMMANDS_KNOWLEDGE,
         "Внутренний канон мира:\n" + LORE,
         rules_eval_block,
@@ -5525,6 +5546,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lore_chat_id = resolve_lore_chat_id(chat_id, gazette_chat)
 
     valid_commands = [
+        "/лико", "/приказ", "/зов", "/созыв", "/собрание", "/все", "/all",
         "/дать_достижение", "/достижение", "/реестр", "/reestr", "/заведение",
         "/закрыть_бизнес", "/close_business", "/создать_бизнес", "/create_business",
         "/дуэль", "/duel", "/дуэль_победа", "/дуэль_поражение", "/дуэль_отмена",
@@ -5547,6 +5569,7 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/праздник_вкл", "/праздник_выкл", "/мини_событие",
         "/сказать", "/объявить", "/нпс", "/npc", "/нпс_реестр", "/реестр_нпс",
         "/семья", "/узы","/слухи", "/rumors", "/откат_сцены", "/rollback_scene",
+        "/лико", "/приказ", "/зов", "/созыв", "/собрание", "/все", "/all"
     ]
 
     # ==========================
@@ -5741,7 +5764,141 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         h_txt, h_kb = build_help_view(sender_user_id, category="menu", is_admin_flag=is_admin(sender_user_id))
         await update.message.reply_text(h_txt, reply_markup=h_kb, parse_mode="HTML")
         return
+# ==========================
+    # ВЫБОР СВОЕГО СМАЙЛИКА ДЛЯ СОЗЫВА (/лико)
+    # ==========================
+    if lower.startswith("/лико") or lower.startswith("катя лико") or lower.startswith("катя, лико"):
+        cmd_pfx = "/лико"
+        for p in ["катя, лико", "катя лико", "/лико"]:
+            if lower.startswith(p):
+                cmd_pfx = p
+                break
 
+        arg = text[len(cmd_pfx):].strip()
+        uid_k = str(sender_user_id)
+        meta = USERS_META.setdefault(uid_k, {"username": username or "", "first_name": first_name})
+
+        if not arg:
+            cur_emoji = meta.get("assigned_emoji")
+            if not cur_emoji:
+                cur_emoji = get_random_liko_emoji()
+                meta["assigned_emoji"] = cur_emoji
+                USERS_META[uid_k] = meta
+                save_users_meta()
+
+            await update.message.reply_text(
+                f"// Ваше текущее лико при созыве: {html.escape(cur_emoji)}\n\n"
+                f"Чтобы выбрать собственный смайлик, отправьте его после команды:\n"
+                f"<i>Пример:</i> <code>/лико 🦊</code> или <code>/лико 💎</code>",
+                parse_mode="HTML"
+            )
+            return
+
+        chosen_emoji = arg.split()[0][:8]
+        meta["assigned_emoji"] = chosen_emoji
+        USERS_META[uid_k] = meta
+        save_users_meta()
+
+        await update.message.reply_text(
+            f"// Отныне ваше лико при созыве — {html.escape(chosen_emoji)}.",
+            parse_mode="HTML"
+        )
+        return
+
+    # ==========================
+    # ВЫСОЧАЙШИЙ СОЗЫВ / ПРИКАЗ / ЗОВ (по 6 чел.)
+    # ==========================
+    summon_prefixes = ("/приказ", "/зов", "/созыв", "/собрание", "/все", "/all")
+    if any(lower.startswith(pfx) for pfx in summon_prefixes):
+        if chat_id >= 0:
+            await update.message.reply_text("// Созыв можно объявлять только в ролевой группе, милая.")
+            return
+
+        if not is_admin(sender_user_id):
+            await update.message.reply_text("// Право отдавать приказ и созывать высший свет принадлежит исключительно монархам и администрации!")
+            return
+
+        parts = text.split(" ", 1)
+        used_cmd = parts[0].lower()
+        reason_text = parts[1].strip() if len(parts) > 1 else "Срочный сбор дворянства при дворе!"
+        title_word = "ПРИКАЗ" if "приказ" in used_cmd else "СОЗЫВ"
+
+        working_msg = await update.message.reply_text("// 🔔 Глашатаи собирают списки...")
+
+        users_to_tag = set()
+        all_db = load_characters()
+
+        for uid_k in all_db.keys():
+            if not uid_k.endswith("_active") and ":" in uid_k:
+                tg_part = uid_k.split(":")[-1]
+                if tg_part.isdigit() and int(tg_part) != context.bot.id:
+                    users_to_tag.add(int(tg_part))
+
+        for uid_str in USERS_META.keys():
+            if uid_str.isdigit() and int(uid_str) != context.bot.id:
+                users_to_tag.add(int(uid_str))
+
+        try:
+            admins_list = await context.bot.get_chat_administrators(chat_id)
+            for adm in admins_list:
+                if not adm.user.is_bot:
+                    users_to_tag.add(adm.user.id)
+                    update_user_meta(adm.user.id, adm.user.username, adm.user.first_name)
+        except Exception:
+            pass
+
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
+        except Exception:
+            pass
+
+        if not users_to_tag:
+            await update.message.reply_text("// В столичных реестрах пока не найдено жителей для сбора.")
+            return
+
+        emoji_tags = []
+        for t_id in sorted(users_to_tag):
+            meta = USERS_META.get(str(t_id), {})
+            user_emoji = meta.get("assigned_emoji")
+            if not user_emoji:
+                user_emoji = get_random_liko_emoji()
+                meta["assigned_emoji"] = user_emoji
+                USERS_META[str(t_id)] = meta
+
+            emoji_tags.append(f'<a href="tg://user?id={t_id}">{html.escape(user_emoji)}</a>')
+
+        save_users_meta()
+
+        header = (
+            f"👑 <b>ВЫСОЧАЙШИЙ {title_word} ЕКАТЕРИНЫ II</b>\n"
+            f"ㅤㅤ∴ ════ ∴ ✦ ∴ ════ ∴\n"
+            f"<i>// Над Петербургом разносится колокольный звон, глашатаи разворачивают гербовые свитки!</i>\n\n"
+            f"📜 <b>Повод:</b>\n"
+            f"<blockquote expandable>{html.escape(reason_text)}</blockquote>\n\n"
+            f"🏛️ <b>Дворянские грамоты вручены:</b>\n"
+        )
+
+        chunk_size = 6
+        total_users = len(emoji_tags)
+        for i in range(0, total_users, chunk_size):
+            chunk = emoji_tags[i:i + chunk_size]
+            tags_line = "  ".join(chunk)
+
+            if i == 0:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"{header}{tags_line}",
+                    parse_mode="HTML"
+                )
+            else:
+                part_num = (i // chunk_size) + 1
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"🔔 <i>Царская депеша (часть {part_num}):</i>\n{tags_line}",
+                    parse_mode="HTML"
+                )
+            await asyncio.sleep(0.4)
+        return
     # ==========================
     # ПРАЗДНИЧНЫЕ МИНИ-СОБЫТИЯ
     # ==========================
