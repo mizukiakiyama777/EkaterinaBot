@@ -5825,27 +5825,61 @@ async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         working_msg = await update.message.reply_text("// 🔔 Глашатаи собирают списки...")
 
-        users_to_tag = set()
+        candidate_ids = set()
+        admin_ids_in_chat = set()
         all_db = load_characters()
 
         for uid_k in all_db.keys():
             if not uid_k.endswith("_active") and ":" in uid_k:
                 tg_part = uid_k.split(":")[-1]
                 if tg_part.isdigit() and int(tg_part) != context.bot.id:
-                    users_to_tag.add(int(tg_part))
+                    candidate_ids.add(int(tg_part))
 
         for uid_str in USERS_META.keys():
             if uid_str.isdigit() and int(uid_str) != context.bot.id:
-                users_to_tag.add(int(uid_str))
+                candidate_ids.add(int(uid_str))
 
         try:
             admins_list = await context.bot.get_chat_administrators(chat_id)
             for adm in admins_list:
                 if not adm.user.is_bot:
-                    users_to_tag.add(adm.user.id)
+                    admin_ids_in_chat.add(adm.user.id)
                     update_user_meta(adm.user.id, adm.user.username, adm.user.first_name)
         except Exception:
             pass
+
+        users_to_tag = set(admin_ids_in_chat)
+        to_check = [uid for uid in candidate_ids if uid not in admin_ids_in_chat]
+
+        sem = asyncio.Semaphore(10)
+
+        async def _check_member(uid):
+            async with sem:
+                for _ in range(2):
+                    try:
+                        member = await context.bot.get_chat_member(chat_id, uid)
+                        if member.user.is_bot:
+                            return None
+                        if member.status in ("creator", "administrator", "member"):
+                            return uid
+                        if member.status == "restricted" and getattr(member, "is_member", True):
+                            return uid
+                        return None
+                    except TelegramError as err:
+                        retry_after = getattr(err, "retry_after", None)
+                        if retry_after:
+                            await asyncio.sleep(float(retry_after) + 0.5)
+                            continue
+                        return None
+                    except Exception:
+                        return None
+                return None
+
+        if to_check:
+            results = await asyncio.gather(*(_check_member(uid) for uid in to_check))
+            for valid_uid in results:
+                if valid_uid is not None:
+                    users_to_tag.add(valid_uid)
 
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=working_msg.message_id)
